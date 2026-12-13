@@ -34938,7 +34938,7 @@ enum AutoTuneBuiltInRules {
    {
     "has": [
      "[subpage-storm] ml2331",
-     "the last was false",
+     "most were false",
      "(MADEIRA_SUBPAGE_FIX=0)"
     ]
    }

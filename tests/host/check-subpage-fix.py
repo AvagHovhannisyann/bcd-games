@@ -3,12 +3,14 @@
 """ml2331: false guest access faults from 4 KB Windows pages on 16 KB iOS host pages (build/ntdll-unix/ios_subpage_*.h).
 
 Checks:
-  1. The hooks sit where they must: the switches are read in virtual_init; the Mach path asks the fix after the existing
-     resolvers and before it dispatches, and reports a raised fault after the exception frame is built; the bus and segv
-     handlers ask it after virtual_handle_fault and before the syscall-fault fallbacks; NtProtect/NtAllocate/NtFree feed the
-     history; both guard branches go through ios_subpage_guard_fault only with the fix on; NtContinue reports [subpage-exc].
-     The switches are literal getenv() names with the documented defaults (MADEIRA_SUBPAGE_FIX off), and every log line of
-     the change carries the marker ml2331.
+  1. The hooks sit where they must, each checked inside its own function: the switches are read in virtual_init; the Mach
+     path asks the fix after the existing resolvers and before it dispatches (a fired guard page is dispatched at once), and
+     reports a raised fault after the exception frame is built; the bus and segv handlers ask it after virtual_handle_fault
+     and before the syscall-fault fallbacks (the bus handler raises a fired guard page itself, after its first system-call check); NtProtect/NtAllocate/NtFree
+     feed the history; both guard branches go through ios_subpage_guard_fault only with the fix on; NtContinue reports
+     [subpage-exc]. The fault path judges only page faults (ESR), changes the record only with the fix on, and resumes at the
+     same instruction only within the retry limit. The switches are literal getenv() names with the documented defaults
+     (MADEIRA_SUBPAGE_FIX off), and every log line of the change carries the marker ml2331.
   2. policy_test.c (the decision layer alone, portable C) builds with -Wall -Wextra -Werror and passes.
   3. On AArch64 (Linux natively, Linux x86-64 with qemu-aarch64 and a cross clang, or a Mac): emu_diff.c compares the
      instruction emulator with the CPU over the generated corpus, and on Linux glue_test.c runs the fault-path glue against
@@ -54,7 +56,11 @@ def warn(text):
 
 
 def sh(cmd, **kw):
-    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, **kw)
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        return subprocess.CompletedProcess(cmd, 124, out + "\nTIMEOUT", "timed out after %ss" % e.timeout)
 
 
 def read(p):
@@ -103,15 +109,47 @@ check("NtAllocateVirtualMemory(Ex) and NtFreeVirtualMemory feed the history",
       virt.count("ios_subpage_hist_note( 'A'") == 2 and virt.count("ios_subpage_hist_note( 'F'") == 1)
 
 check("signal_arm64_ios.c includes ios_subpage_sig.h once", sig.count('#include "ios_subpage_sig.h"') == 1)
-check("the Mach path asks the fix after the resolvers rejected the fault and before dispatch, then reports a raised fault",
-      order(sig, "if (st != STATUS_ACCESS_VIOLATION) goto dispatch;", "ios_subpage_mach( thread, &mc, have_neon, &rec, thread_teb )",
+mach = func_body(sig, "static int ios_mach_deliver_guest_exception_inner(")
+check("the Mach path asks the fix after the resolvers rejected the fault and before dispatch, dispatches a fired guard page at "
+      "once, then reports a raised fault",
+      sig.count("ios_subpage_mach( thread, &mc, have_neon, &rec, thread_teb )") == 1 and
+      order(mach, "st = ios_virtual_handle_fault_for_thread( &rec, teb );", "if (st != STATUS_ACCESS_VIOLATION) goto dispatch;",
+            "ios_subpage_mach( thread, &mc, have_neon, &rec, thread_teb )",
             "if (spr == IOS_SPF_EMULATED) { *state = mc.__ss; return 1; }", "if (spr == IOS_SPF_RETRY) return 2;",
-            "ios_virtual_setup_exception_for_thread", "ios_subpage_mach_raised( thread, pc, &rec )"))
-check("the bus handler asks the fix after virtual_handle_fault and before ios_bus_syscall_fault",
-      order(sig, "virtual_handle_fault", 'ios_subpage_signal( bus_ctx, &vrec, "bus" )', "ios_bus_syscall_fault"))
-seg = sig[sig.find("static void segv_handler"):]
-check("the segv handler asks the fix after virtual_handle_fault and before handle_syscall_fault",
-      order(seg, "virtual_handle_fault", '"segv" )', "handle_syscall_fault"))
+            "if (spr == IOS_SPF_RAISE) goto dispatch;", "\ndispatch:", "ios_virtual_setup_exception_for_thread",
+            "ios_subpage_mach_raised( thread, pc, &rec )"), mach[:300])
+bus = func_body(sig, "static void bus_handler(")
+check("the bus handler asks the fix after virtual_handle_fault and before ios_bus_syscall_fault; a fired guard page goes "
+      "through the system-call check, then to bus_fatal",
+      sig.count('ios_subpage_signal( bus_ctx, &vrec, "bus" )') == 1 and
+      order(bus, "if (!virtual_handle_fault( &vrec, (void *)SP_sig(bus_ctx) ))", 'ios_subpage_signal( bus_ctx, &vrec, "bus" )',
+            "if (spr == IOS_SPF_EMULATED || spr == IOS_SPF_RETRY)",
+            "if (ios_bus_syscall_fault( bus_ctx, &vrec ))", "if (spr == IOS_SPF_RAISE)", "rec = vrec;", "goto bus_fatal;",
+            "if (ios_bus_syscall_fault( bus_ctx, &vrec ))", "\nbus_fatal:", "setup_exception( sigcontext, &rec );") and
+      bus.count("if (ios_bus_syscall_fault( bus_ctx, &vrec ))") == 2, bus[:300])
+seg = func_body(sig, "static void segv_handler(")
+check("the segv handler asks the fix after virtual_handle_fault and before handle_syscall_fault (a fired guard page goes on "
+      "like a declined fault)",
+      sig.count('ios_subpage_signal( context, &rec, "segv" )') == 1 and
+      order(seg, "if (!virtual_handle_fault( &rec, (void *)SP_sig(context) ))", 'ios_subpage_signal( context, &rec, "segv" )',
+            "if (spr == IOS_SPF_EMULATED || spr == IOS_SPF_RETRY)", "if (handle_syscall_fault( context, &rec ))"), seg[:300])
+ff = func_body(hs, "static int ios_subpage_fix_fault(")
+check("the fault path judges only page faults (ESR), and only before it reads the instruction",
+      order(ff, "if (!spf_esr_page_fault( c->esr )) return IOS_SPF_DECLINE;", "ios_fault_read_insn(") and
+      "c.esr = (uint32_t)mc->__es.__esr;" in hs and "c.esr = (uint32_t)uc->uc_mcontext->__es.__esr;" in hs)
+fix_block = ff[ff.find("    if (ios_subpage_fix_on)\n    {"):]
+fix_block = fix_block[:fix_block.find("\n    }\n") + 7]
+check("with the fix off the record is not changed: every write to it is inside the fix-on block",
+      fix_block and len(re.findall(r"c->rec->Exception\w+(?:\[\d\])?\s*=[^=]", ff)) ==
+      len(re.findall(r"c->rec->Exception\w+(?:\[\d\])?\s*=[^=]", fix_block)) >= 3, fix_block[:400])
+check("every resume at the same instruction passes the retry limit",
+      ff.count("return IOS_SPF_RETRY;") == ff.count("ios_subpage_may_retry( c, pc, now )") == 4)
+check("the relax holds virtual_mutex by trylock and checks the pages it judged; firing a guard page waits like the "
+      "guard-page service",
+      order(func_body(hv, "int ios_subpage_relax("), "pthread_mutex_trylock( &virtual_mutex )", "!= pg->vprot[i]",
+            "mach_vm_protect", "pthread_mutex_unlock( &virtual_mutex )") and
+      order(func_body(hv, "int ios_subpage_guard_fire("), "mutex_lock( &virtual_mutex );", "& VPROT_GUARD",
+            "set_page_vprot_bits", "mprotect_range", "mutex_unlock( &virtual_mutex );"))
 check("NtContinueEx reports the outcome of the first access violations ([subpage-exc])", "ios_subpage_exc_continue(" in srv)
 
 for name, default in (("MADEIRA_SUBPAGE_FIX", "0"), ("MADEIRA_SUBPAGE_EMULATE", "1"), ("MADEIRA_SUBPAGE_DIAG", "1"),
@@ -129,8 +167,9 @@ for path, text in (("ios_subpage_virt.h", hv), ("ios_subpage_sig.h", hs), ("ios_
         tags.append((path, m.group(0)))
 unmarked = [t for t in tags if "ml2331" not in t[1] and not t[1].startswith('"[subpage-diag] ml2331')]
 check("every [subpage-*] log line of the change carries the marker ml2331 (%d lines)" % len(tags), tags and not unmarked, unmarked[:5])
-check("the fault path takes no lock but the existing ones and writes the log with dprintf only (no TRACE/ERR/printf there)",
-      not re.search(r"\b(ERR|WARN|TRACE|FIXME|printf|fprintf|malloc|free|pthread_mutex_lock)\s*\(", hs.replace("dprintf", "")))
+check("the fault-path side waits for no lock itself and writes the log with dprintf only (no TRACE/ERR/printf there)",
+      not re.search(r"\b(ERR|WARN|TRACE|FIXME|printf|fprintf|malloc|free|pthread_mutex_lock|mutex_lock)\s*\(",
+                    hs.replace("dprintf", "")))
 
 # ---- 2. the decision layer ------------------------------------------------------------------------------------------
 cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
@@ -239,7 +278,7 @@ else:
     note("no llvm-mingw: the rebuild comparison of the self-test program is skipped")
 st = SRC.read_text()
 for case in ("a.siblings-writable", "a.readonly-enforced", "b.handler-continue", "c.guard-fires-once", "c.siblings-of-guard",
-             '"d.smc-anon"', "e.writecopy-write", "f.copy-siblings-land", '"g.smc-image"'):
+             "c.straddle-into-guard", '"d.smc-anon"', "e.writecopy-write", "f.copy-siblings-land", '"g.smc-image"'):
     check("the self-test has case " + case.strip('"'), case in st)
 check("the self-test ends in a RESULT line and reports a lone read-only 4 KB page as GAP, not as a pass",
       '"RESULT "' in st and 'begin_gap( "a.readonly-enforced" )' in st)

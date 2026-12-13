@@ -10,7 +10,7 @@
  "next": [
   "env.MADEIRA_SUBPAGE_FIX = 1"
  ],
- "note": "synthetic (ml2331): the reported black-screen hang (build 1009, iPad13,16, a 64-bit Direct3D 11 game, about 237,000 access violations on one 16 KB host page) as a build with ml2331 logs it: one [subpage-storm] line whose 1000th fault was false, with the fix off, and three minutes without a frame; the player said it froze. Expected: MADEIRA_SUBPAGE_FIX = 1 at once (noRetry).",
+ "note": "synthetic (ml2331): the reported black-screen hang (build 1009, iPad13,16, a 64-bit Direct3D 11 game, about 237,000 access violations on one 16 KB host page) as a build with ml2331 logs it: one [subpage-storm] line saying most of its 1000 faults were false, with the fix off, and three minutes without a frame; the player said it froze. Expected: MADEIRA_SUBPAGE_FIX = 1 at once (noRetry).",
  "outcome": "hung",
  "stage": 2,
  "status": "trying"

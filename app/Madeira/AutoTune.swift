@@ -540,6 +540,13 @@ enum AutoTune {
             LogStore.shared.log("[autotune] \(m.title): Wine never started (no debugger answered BCD's request for the JIT pool); this is not a session of the game and is not scored")
             return
         }
+        // ml2331: env.MADEIRA_SUBPAGE_SELFTEST made the app run BCD's sub-page self-test in place of the game (AutoTuneLogFacts.subpageSelftest):
+        // not a session of the game, so nothing is scored and no line is tried, kept or dropped for it (the self-test's own faults could match a
+        // rule such as subpage-false-fault-storm, and its exit after a few seconds would judge a trial).
+        if scanner.facts.subpageSelftest {
+            LogStore.shared.log("[autotune] \(m.title): this session ran BCD's sub-page self-test (env.MADEIRA_SUBPAGE_SELFTEST) in place of the game; it is not a session of the game and is not scored")
+            return
+        }
         var report = AutoTuneEngine.report(end, scanner, rules: rules, signals: ruleSignals + tried)
         let missing = zip(before.candidate ?? [], scanner.counts.suffix(tried.count)).filter { $0.1 == 0 }.map(\.0)
         if !missing.isEmpty && report.outcome != "inconclusive" {

@@ -35,9 +35,11 @@
  *
  * MADEIRA_SUBPAGE_POLICY selects what "stricter" may cost:
  *   intersect (default)  a sibling's protection is never weakened: any stricter sibling means SPF_EMULATE.
- *   union                legacy composition: the host page may grant what any of its 4 KB pages grants (this is what
- *                        get_host_page_vprot always did), so only a sibling GUARD page forces SPF_EMULATE; read-only
- *                        siblings are relaxed with the rest, exactly as they are on every page without EXEC today.
+ *   union                the host page may grant what any of its 4 KB pages grants (get_host_page_vprot's union, as
+ *                        on every host page without EXEC), so read-only, no-access and write-watched siblings are
+ *                        relaxed with the rest. A sibling GUARD page or a code page FEX write-protects (EXEC without
+ *                        WRITE) still forces SPF_EMULATE: relaxing would disarm the guard or hide the code write FEX
+ *                        must see, and before this fix such host pages were never opened either.
  * Neither policy changes what NtQueryVirtualMemory reports: only the host protection and the faulting thread's
  * registers are touched, never pages_vprot (the guard sub-page clears its own GUARD bit, as Windows does).
  *
@@ -46,8 +48,8 @@
  * A relax that is undone again (FEX re-protects the page after every translation, the guest flips it) would fault,
  * relax, fault, relax. spf_note() counts relaxes per host page in one-second windows; more than SPF_VOLATILE_RELAXES in
  * one window marks the page volatile: it is not relaxed again, every later false fault on it is emulated, and
- * [subpage-fix] says so once. With MADEIRA_FEX_SMC_AUTO_FULL=1 FEX also stops write-protecting the code pages of such
- * a host page and validates their blocks instead (see tools/patch-fex-ios-subpage-hostpage.py).
+ * [subpage-fix] says so once. (A FEX-side remedy, host-page-aware SMC tracking, is specified in
+ * docs/subpage-fix/FEX-SPEC.md; this tree does not change FEX.)
  *
  * No Wine type, no Mach type, no libc call except what the caller passes in: async-signal-safe, lock-free, and
  * tests/host/check-subpage-fix.py compiles it on its own.
@@ -88,6 +90,7 @@ enum spf_verdict { SPF_GENUINE = 0, SPF_RETRY, SPF_RELAX, SPF_EMULATE };
 #define SPF_WHY_READONLY   0x04
 #define SPF_WHY_WATCH      0x08
 #define SPF_WHY_TRAP       0x10   /* EXEC without WRITE: looks like FEX's SMC write protection (or plain code) */
+#define SPF_WHY_NEVER_RELAX (SPF_WHY_GUARD | SPF_WHY_TRAP)   /* siblings the host page is never opened across */
 
 /* why a touched page refuses (SPF_GENUINE) */
 enum spf_refuse { SPF_REFUSE_NONE = 0, SPF_REFUSE_UNCOMMITTED, SPF_REFUSE_GUARD, SPF_REFUSE_NOACCESS, SPF_REFUSE_READONLY };
@@ -207,7 +210,7 @@ static inline void spf_classify( const struct spf_pages *pages, uintptr_t ea, ui
     }
 
     if (!res->stricter) res->verdict = SPF_RELAX;
-    else if (policy == SPF_POLICY_UNION && !(res->why & SPF_WHY_GUARD)) res->verdict = SPF_RELAX;
+    else if (policy == SPF_POLICY_UNION && !(res->why & SPF_WHY_NEVER_RELAX)) res->verdict = SPF_RELAX;
     else res->verdict = SPF_EMULATE;
 }
 
@@ -266,7 +269,7 @@ static inline const char *spf_vprot_text( uint8_t v, char buf[8] )
 struct ios_subpage_event
 {
     const char *path;        /* "mach", "bus", "segv" */
-    uintptr_t   far, ea;
+    uintptr_t   fault_addr, ea;  /* (not "far": Wine's minwindef.h defines that name as a macro) */
     uint32_t    len;
     int         need;        /* SPF_NEED_*; 0 when the instruction was not decoded */
     uint64_t    host_pc, guest_rip;
@@ -320,7 +323,8 @@ static inline const char *spf_parse_fex_smc( const char *s )
 
 /* ---- per-host-page bookkeeping (thrash guard, per-page log cap, counters for the summary) ------------------------ */
 
-#define SPF_TABLE           512                 /* host pages tracked at once; a full table only loses statistics */
+#define SPF_TABLE           512                 /* host pages tracked at once; a full table loses the statistics, the
+                                                   [subpage-storm] line and the thrash guard of further pages */
 #define SPF_WINDOW_MS       1000u
 #define SPF_VOLATILE_RELAXES 64u                /* more relaxes than this in one window: the page is volatile */
 #define SPF_DIAG_PER_PAGE   20u                 /* [subpage-diag] lines per host page */
@@ -338,7 +342,8 @@ struct spf_slot
     uint64_t faults;          /* false faults (relax + emulate) */
     uint64_t emulated;
     uint64_t relaxed;
-    uint64_t genuine;         /* faults raised to the guest (genuine ones, and false ones the fix did not resolve) */
+    uint64_t raised;          /* access violations raised to the guest: genuine ones, and false ones not resolved */
+    uint64_t raised_false;    /* of those, the false ones (their 4 KB page allows the access) */
     uint64_t faults_said;     /* `faults` at the last summary */
 };
 
@@ -349,11 +354,14 @@ struct spf_table
     uint32_t pages_full;      /* lookups that found no free slot */
 };
 
-/* Find or claim the slot of host page `page`. NULL when the table is full. Lock-free (linear probing, CAS claim). */
+/* Find or claim the slot of host page `page`. NULL when the table is full, and for host page 0 (0 marks a free slot;
+ * null-pointer faults land there all the time and must not share a slot with a real page). Lock-free (linear
+ * probing, CAS claim). */
 static inline struct spf_slot *spf_slot_get( struct spf_table *t, uint64_t page )
 {
     unsigned h = (unsigned)((page >> 14) * 2654435761u) % SPF_TABLE, i;
 
+    if (!page) return NULL;
     for (i = 0; i < SPF_TABLE; i++)
     {
         struct spf_slot *s = &t->slot[(h + i) % SPF_TABLE];
@@ -416,15 +424,90 @@ static inline int spf_summary_due( struct spf_table *t, uint32_t now_ms, uint32_
 
 /* Effective strategy after the thrash guard and the switches.
  *   emulate_on: MADEIRA_SUBPAGE_EMULATE. With it off, SPF_EMULATE degrades to SPF_RELAX (the sibling's restriction is
- *   dropped, which is the pre-fix behaviour of every page without EXEC) unless a sibling is a guard page, in which case
- *   the fault is left alone (-1): a guard page must fire, and relaxing would silently disarm it.
+ *   dropped, which is the pre-fix behaviour of every page without EXEC) unless a sibling is a guard page or a code page
+ *   FEX write-protects, in which case the fault is left alone (-1): a guard page must fire and a code write must reach
+ *   FEX, and relaxing would silently disarm both.
  *   A volatile page is never relaxed: SPF_RELAX becomes SPF_EMULATE (when emulation is on). */
 static inline int spf_strategy( const struct spf_result *res, int emulate_on, int is_volatile )
 {
     int v = res->verdict;
     if (v == SPF_RELAX && is_volatile && emulate_on) return SPF_EMULATE;
-    if (v == SPF_EMULATE && !emulate_on) return (res->why & SPF_WHY_GUARD) ? -1 : SPF_RELAX;
+    if (v == SPF_EMULATE && !emulate_on) return (res->why & SPF_WHY_NEVER_RELAX) ? -1 : SPF_RELAX;
     return v;
+}
+
+/* Is this fault a page fault the host page's protection can explain? The ESR of a data abort (EC 0x24/0x25) with a
+ * translation (DFSC 0x04-0x07), access-flag (0x08-0x0B) or permission (0x0C-0x0F) fault status. An alignment fault
+ * (0x21), an external abort or anything else keeps its existing handling. 0 (the ESR is not known) is accepted; the
+ * retry limit below still bounds what follows. */
+static inline int spf_esr_page_fault( uint32_t esr )
+{
+    unsigned ec = (esr >> 26) & 0x3f, dfsc = esr & 0x3f;
+    if (!esr) return 1;
+    return (ec == 0x24 || ec == 0x25) && dfsc >= 0x04 && dfsc <= 0x0f;
+}
+
+/* ---- retry limit ------------------------------------------------------------------------------------------------
+ * Resuming at the same instruction (SPF_RETRY, or after a relax) must end. A fault that comes back at the same
+ * thread, instruction and address more than SPF_RETRY_LIMIT times within SPF_RETRY_WINDOW_MS is not one the host
+ * page's protection explains (or a relax that does not stick): it is then emulated or left to the existing handling.
+ * A livelock refaults within microseconds, so it reaches the limit at once; a loop that meets the same false fault
+ * again after the guest re-protected the page does not. Lock-free. When the probe range is full, the entry to reuse
+ * is a stale one, else the one with the fewest resumes (a one-off), so a key that keeps coming back keeps its count.
+ * Races only miscount. */
+#define SPF_RETRY_TRACK     64
+#define SPF_RETRY_PROBE     8
+#define SPF_RETRY_LIMIT     8u
+#define SPF_RETRY_WINDOW_MS 100u
+
+struct spf_retry
+{
+    uint64_t key;             /* 0 = free */
+    uint32_t n, ms, last;     /* resumes in the window, start of the window, last resume */
+};
+
+static inline uint64_t spf_retry_key( uint64_t who, uint64_t pc, uint64_t addr )
+{
+    uint64_t k = (who * 0x9e3779b97f4a7c15ull) ^ (pc * 0xc2b2ae3d27d4eb4full) ^ (addr * 0x165667b19e3779f9ull);
+    return k ? k : 1;
+}
+
+/* Count one resume of `key` at `now_ms`; returns how many resumes of it the current window holds. */
+static inline unsigned spf_retry_note( struct spf_retry *t, uint64_t key, uint32_t now_ms )
+{
+    unsigned h = (unsigned)(key >> 40) % SPF_RETRY_TRACK, i;
+    struct spf_retry *victim = NULL;
+    uint32_t victim_n = 0, victim_age = 0;
+    uint64_t cur;
+
+    for (i = 0; i < SPF_RETRY_PROBE; i++)
+    {
+        struct spf_retry *r = &t[(h + i) % SPF_RETRY_TRACK];
+        uint32_t age, n;
+        cur = __atomic_load_n( &r->key, __ATOMIC_ACQUIRE );
+        if (cur == key)
+        {
+            __atomic_store_n( &r->last, now_ms, __ATOMIC_RELAXED );
+            if (now_ms - __atomic_load_n( &r->ms, __ATOMIC_RELAXED ) >= SPF_RETRY_WINDOW_MS)
+            {
+                __atomic_store_n( &r->ms, now_ms, __ATOMIC_RELAXED );
+                __atomic_store_n( &r->n, 1, __ATOMIC_RELAXED );
+                return 1;
+            }
+            return __atomic_add_fetch( &r->n, 1, __ATOMIC_RELAXED );
+        }
+        age = now_ms - __atomic_load_n( &r->last, __ATOMIC_RELAXED );
+        n = (!cur || age >= SPF_RETRY_WINDOW_MS) ? 0 : __atomic_load_n( &r->n, __ATOMIC_RELAXED );
+        if (!victim || n < victim_n || (n == victim_n && age > victim_age)) { victim = r; victim_n = n; victim_age = age; }
+    }
+    cur = __atomic_load_n( &victim->key, __ATOMIC_ACQUIRE );
+    if (__atomic_compare_exchange_n( &victim->key, &cur, key, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
+    {
+        __atomic_store_n( &victim->ms, now_ms, __ATOMIC_RELAXED );
+        __atomic_store_n( &victim->last, now_ms, __ATOMIC_RELAXED );
+        __atomic_store_n( &victim->n, 1, __ATOMIC_RELAXED );
+    }
+    return 1;
 }
 
 #endif /* IOS_SUBPAGE_FIX_H */

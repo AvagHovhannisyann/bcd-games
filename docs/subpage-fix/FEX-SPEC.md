@@ -32,16 +32,19 @@ and not implemented. The unix-side fix (`TECHNICAL.md`) does not depend on any o
    PAGE_EXECUTE_READ where it set PAGE_EXECUTE_READWRITE. Hiding that needs a guest-protection shadow in FEX or a "protect for the
    emulator" call in Wine that does not touch the reported vprot.
 
-**With ml2331's fix on**, item 2 is not needed for correctness: the unix side completes the sibling's access before FEX sees the fault,
-and the trap on the code page stays. Item 2 would still save the emulation cost on pages that are written very often.
+**With ml2331's fix on** (and `MADEIRA_SUBPAGE_EMULATE` at its default 1), item 2 is not needed for correctness: the unix side
+emulates the sibling's access before FEX sees the fault, and the trap on the code page stays. The unix side never relaxes a host page
+across a trapped page, whatever the policy. With `MADEIRA_SUBPAGE_EMULATE=0` such a fault goes to FEX and the guest as before. Item 2
+would still save the emulation cost on pages that are written very often.
 
 ## 2. Thrash fallback (`MADEIRA_FEX_SMC_AUTO_FULL`, task section 7.3.5)
 
 **Wanted, default 0:** when one host page has been untrapped and re-trapped more than 64 times in one second, stop trapping it and
 validate its blocks at entry instead. If FEX cannot do that per page, switch the process to `SMCChecks=full`, once, with a log line.
 
-**The unix side already does its half:** `[subpage-fix] ml2331 volatile page ...` after 64 relax cycles, and then only emulates on that
-page.
+**The unix side already does its half** for the host pages it relaxes: `[subpage-fix] ml2331 volatile page ...` after 64 relax cycles,
+and then only emulates on that page. Host pages beside a trapped page are never relaxed, only emulated, so FEX's own re-trap cycles are
+not covered by this.
 
 ## 3. `MADEIRA_FEX_SMC`
 

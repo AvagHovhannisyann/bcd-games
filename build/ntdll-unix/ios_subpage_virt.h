@@ -13,11 +13,13 @@
  *   ios_subpage_relax
  *                   strategy R: add READ (or READ|WRITE) to the host protection of the touched host pages, never EXEC,
  *                   never beyond max_protection, never on a JIT-pool page or an anonymous JIT alias (those are R-X by
- *                   design, ml638/ml640). No Wine state changes, so no lock: safe on the Mach exception thread.
- *   ios_subpage_guard_fault
+ *                   design, ml638/ml640). Under virtual_mutex, taken by trylock only (never waits, so safe on the Mach
+ *                   exception thread), after checking that the 4 KB pages are still as they were judged.
+ *   ios_subpage_guard_fault / ios_subpage_guard_fire
  *                   PAGE_GUARD per 4 KB page: with the fix on, a guard page fires once for an access to ITSELF and
  *                   only its own GUARD bit is cleared; an access to a sibling leaves the guard armed (the fault path
- *                   then emulates that access). Without the fix, the legacy branch clears the bit on all four.
+ *                   then emulates that access); an access that runs into it from the page below fires it
+ *                   (ios_subpage_guard_fire). Without the fix, the legacy branch clears the bit on all four.
  *   ios_subpage_note_write
  *                   an emulated store clears VPROT_WRITEWATCH of the 4 KB pages it wrote, as a real fault would
  *   history ring    the last NtProtectVirtualMemory / NtAllocateVirtualMemory(Ex) / NtFreeVirtualMemory calls, so a
@@ -109,6 +111,7 @@ int ios_subpage_host_region( uintptr_t addr, int *cur, int *max, int *share )
     mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
     natural_t depth = 16;
 
+    /* every argument is a pointer or 32 bits wide, so the shim's missing prototype is harmless here */
     if (mach_vm_region_recurse( mach_task_self(), &raddr, &rsize, &depth, (vm_region_recurse_info_t)&info,
                                 &count ) != KERN_SUCCESS) return -1;
     if (raddr > want) return -1;   /* a hole: the next region starts above the page */
@@ -165,27 +168,38 @@ static int ios_subpage_is_pool_page( uintptr_t hp )
     return ios_jit_anon_alias_lookup( hp ) || ios_jit_anon_alias_lookup( hp + SPF_HOST_PAGE - 1 );
 }
 
-/* Strategy R. Returns 0 when every touched host page now allows the access, else a negative reason:
- *   -2 JIT pool / anonymous alias page, -3 the host page is executable (pool memory), -4 max_protection forbids it,
- *   -5 mach_vm_protect failed, -1 the page is not mapped. */
-int ios_subpage_relax( uintptr_t ea, uint32_t len, int need )
+/* Strategy R. `pg` is what the fault was judged on (ios_subpage_peek of the same access). Returns 0 when every touched
+ * host page now allows the access, else a negative reason:
+ *   -1 the page is not mapped, -2 JIT pool / anonymous alias page, -3 the host page is executable (pool memory),
+ *   -4 max_protection forbids it, -5 mach_vm_protect failed, -6 virtual_mutex is busy, -7 a 4 KB page changed since it
+ *   was judged.
+ * Holding virtual_mutex (trylock: never waits) orders the relax against NtProtectVirtualMemory / NtFreeVirtualMemory:
+ * a protection or a free that lands between the judgement and the relax is seen (-7) instead of being undone. */
+int ios_subpage_relax( uintptr_t ea, uint32_t len, int need, const struct spf_pages *pg )
 {
     uintptr_t hp = ea & ~(uintptr_t)host_page_mask, last = (ea + len - 1) & ~(uintptr_t)host_page_mask;
-    int want = need == SPF_NEED_WRITE ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ;
+    int want = need == SPF_NEED_WRITE ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ, ret = 0;
+    unsigned i;
 
+    if (pthread_mutex_trylock( &virtual_mutex )) return -6;
+    for (i = 0; i < pg->nhost * SPF_SUBS; i++)
+        if (get_page_vprot( (const void *)(pg->base + i * page_size) ) != pg->vprot[i]) { ret = -7; goto done; }
     for (;; hp += host_page_size)
     {
         int cur, max;
-        if (ios_subpage_is_pool_page( hp )) return -2;
-        if (ios_subpage_host_region( hp, &cur, &max, NULL )) return -1;
-        if (cur & VM_PROT_EXECUTE) return -3;
-        if (((cur | want) & max) != (cur | want)) return -4;
+        if (ios_subpage_is_pool_page( hp )) { ret = -2; break; }
+        if (ios_subpage_host_region( hp, &cur, &max, NULL )) { ret = -1; break; }
+        if (cur & VM_PROT_EXECUTE) { ret = -3; break; }
+        if (((cur | want) & max) != (cur | want)) { ret = -4; break; }
         if ((cur | want) != cur &&
-            mach_vm_protect( mach_task_self(), (mach_vm_address_t)hp, host_page_size, FALSE, cur | want ) != KERN_SUCCESS)
-            return -5;
+            mach_vm_protect( mach_task_self(), (mach_vm_address_t)hp, (mach_vm_size_t)host_page_size, FALSE,
+                             cur | want ) != KERN_SUCCESS)
+        { ret = -5; break; }
         if (hp == last) break;
     }
-    return 0;
+done:
+    pthread_mutex_unlock( &virtual_mutex );
+    return ret;
 }
 
 /* The pages_vprot byte of `addr`, for the lock-free WRITEWATCH clear below; NULL when it has none. */
@@ -230,12 +244,37 @@ static NTSTATUS ios_subpage_guard_fault( void *addr, char *host_page )
     {
         set_page_vprot_bits( ROUND_ADDR( addr, page_mask ), page_size, 0, VPROT_GUARD );
         mprotect_range( host_page, host_page_size, 0, 0 );
-        if (ios_subpage_diag_on && said++ < 16)
+        if (ios_subpage_diag_on && __atomic_add_fetch( &said, 1, __ATOMIC_RELAXED ) <= 16)
             dprintf( 2, "[subpage-fix] ml2331 guard page %p fired for %p; its siblings in host page %p keep their guard bits\n",
                      ROUND_ADDR( addr, page_mask ), addr, host_page );
         return STATUS_GUARD_PAGE_VIOLATION;
     }
     return STATUS_ACCESS_VIOLATION;
+}
+
+/* An access runs from an accessible 4 KB page into the guard page holding `addr` (ios_subpage_fix_fault found it so;
+ * the fault address lies in the page below, so virtual_handle_fault did not fire it): fire it as Windows does, once.
+ * Waits for virtual_mutex like the guard-page service this fault already went through (ios_vm_fault_lock on the Mach
+ * thread, which the faulting thread cannot hold by now; virtual_handle_fault on the signal path, where the mutex is
+ * recursive). The Mach thread has ios_in_mach_exc raised, so mprotect_range logs nothing there. Returns 1 when the
+ * guard bit was set and is now clear (the caller raises STATUS_GUARD_PAGE_VIOLATION), 0 when it is already gone. */
+int ios_subpage_guard_fire( uintptr_t addr )
+{
+    static unsigned said;
+    char *page = ROUND_ADDR( (void *)addr, page_mask );
+    int fired = 0;
+
+    mutex_lock( &virtual_mutex );
+    if (get_page_vprot( page ) & VPROT_GUARD)
+    {
+        set_page_vprot_bits( page, page_size, 0, VPROT_GUARD );
+        mprotect_range( ROUND_ADDR( page, host_page_mask ), host_page_size, 0, 0 );
+        fired = 1;
+    }
+    mutex_unlock( &virtual_mutex );
+    if (fired && ios_subpage_diag_on && __atomic_add_fetch( &said, 1, __ATOMIC_RELAXED ) <= 16)
+        dprintf( 2, "[subpage-fix] ml2331 guard page %p fired: an access ran into it from the 4 KB page below\n", page );
+    return fired;
 }
 
 /* ---- history of the memory calls ------------------------------------------------------------------------------ */
@@ -416,19 +455,21 @@ void ios_subpage_diag( const struct ios_subpage_event *ev, const struct spf_page
     char line[900], vbuf[200];
     size_t len;
     unsigned i;
+    unsigned long n;
 
     if (!ios_subpage_diag_on || !spf_diag_admit( slot )) return;
-    if (++ios_subpage_diag_total > 4000 && (ios_subpage_diag_total % 10000)) return;   /* global ceiling */
+    n = __atomic_add_fetch( &ios_subpage_diag_total, 1, __ATOMIC_RELAXED );
+    if (n > 4000 && (n % 10000)) return;   /* global ceiling */
 
     dprintf( 2, "[subpage-diag] ml2331 #%lu %s %s far=%#lx ea=%#lx len=%u pc=%#llx rip=%#llx insn=%08x(%s) tid=%04x -> %s "
                 "[verdict %s%s%s] host-page=%#lx faults=%llu\n",
-             ios_subpage_diag_total, ev->path, ev->need == SPF_NEED_WRITE ? "W" : ev->need == SPF_NEED_READ ? "R" : "?",
-             (unsigned long)ev->far, (unsigned long)ev->ea, ev->len, (unsigned long long)ev->host_pc,
+             n, ev->path, ev->need == SPF_NEED_WRITE ? "W" : ev->need == SPF_NEED_READ ? "R" : "?",
+             (unsigned long)ev->fault_addr, (unsigned long)ev->ea, ev->len, (unsigned long long)ev->host_pc,
              (unsigned long long)ev->guest_rip, ev->insn, ev->insn_kind, ev->tid, ev->action,
              res ? spf_verdict_name( res->verdict ) : "undecoded", res && res->verdict == SPF_GENUINE ? " " : "",
              res && res->verdict == SPF_GENUINE ? spf_refuse_name( res->refuse ) : "",
-             (unsigned long)(ev->far & ~(uintptr_t)host_page_mask),
-             slot ? (unsigned long long)(slot->faults + slot->genuine) : 0ULL );
+             (unsigned long)(ev->fault_addr & ~(uintptr_t)host_page_mask),
+             slot ? (unsigned long long)(slot->faults + slot->raised) : 0ULL );
 
     if (!pg) return;
     for (i = 0; i < pg->nhost; i++)
@@ -453,7 +494,7 @@ void ios_subpage_diag( const struct ios_subpage_event *ev, const struct spf_page
         }
         dprintf( 2, "%s\n", line );
     }
-    ios_subpage_view_text( ev->far, vbuf, sizeof(vbuf) );
+    ios_subpage_view_text( ev->fault_addr, vbuf, sizeof(vbuf) );
     line[0] = 0;
     ios_subpage_hist_text( pg->base, pg->base + pg->nhost * SPF_HOST_PAGE, 4, line, sizeof(line) );
     dprintf( 2, "[subpage-diag] ml2331   %s; last calls:%s\n", vbuf, line );
@@ -471,16 +512,17 @@ void ios_subpage_summary( uint32_t now_ms )
         struct spf_slot *s = &ios_subpage_table.slot[i];
         unsigned long long all, said;
         if (!__atomic_load_n( &s->page, __ATOMIC_ACQUIRE )) continue;
-        all = __atomic_load_n( &s->faults, __ATOMIC_RELAXED ) + __atomic_load_n( &s->genuine, __ATOMIC_RELAXED );
+        all = __atomic_load_n( &s->faults, __ATOMIC_RELAXED ) + __atomic_load_n( &s->raised, __ATOMIC_RELAXED );
         said = s->faults_said;
         total += all;
         if (all == said) continue;
         s->faults_said = all;
         active++;
         if (shown++ < 12)
-            dprintf( 2, "[subpage-diag] ml2331 summary host-page=%#llx +%llu (total %llu: emulated %llu relaxed %llu raised %llu)%s\n",
+            dprintf( 2, "[subpage-diag] ml2331 summary host-page=%#llx +%llu (total %llu: emulated %llu relaxed %llu raised %llu, "
+                        "%llu of them false)%s\n",
                      (unsigned long long)s->page, all - said, all, (unsigned long long)s->emulated,
-                     (unsigned long long)s->relaxed, (unsigned long long)s->genuine,
+                     (unsigned long long)s->relaxed, (unsigned long long)s->raised, (unsigned long long)s->raised_false,
                      spf_is_volatile( s ) ? " volatile" : "" );
     }
     if (active)
@@ -488,17 +530,21 @@ void ios_subpage_summary( uint32_t now_ms )
                  active, total, ios_subpage_table.pages_full );
 }
 
-/* Count a guest-bound fault the fix did not resolve (genuine, or false with the fix off). At 1000 on one host page, one
- * line that every session prints whatever MADEIRA_SUBPAGE_DIAG says: the storm's signature for the log readers. */
+/* Count an access violation raised to the guest on its host page: a genuine one, or a false one the fix did not
+ * resolve (fix off, or not resolvable). At 1000 on one host page, one line that every session prints whatever
+ * MADEIRA_SUBPAGE_DIAG says: the storm's signature for the log readers, with how many of the 1000 were false (their
+ * 4 KB page allows the access), and "most were false" when more than half were. */
 void ios_subpage_note_delivered( struct spf_slot *slot, uintptr_t host_page, int was_false )
 {
     static unsigned said;
-    uint64_t n;
+    uint64_t n, nf;
 
     if (!slot) return;
-    n = __atomic_add_fetch( &slot->genuine, 1, __ATOMIC_RELAXED );
-    if (n == 1000 && said++ < 8)
-        dprintf( 2, "[subpage-storm] ml2331 host page %#lx: 1000 access violations raised to the guest; the last was %s "
-                    "(MADEIRA_SUBPAGE_FIX=%d)\n", (unsigned long)host_page,
-                 was_false ? "false (its 4 KB page allows the access)" : "genuine", ios_subpage_fix_on );
+    nf = was_false ? __atomic_add_fetch( &slot->raised_false, 1, __ATOMIC_RELAXED )
+                   : __atomic_load_n( &slot->raised_false, __ATOMIC_RELAXED );
+    n = __atomic_add_fetch( &slot->raised, 1, __ATOMIC_RELAXED );
+    if (n == 1000 && __atomic_add_fetch( &said, 1, __ATOMIC_RELAXED ) <= 8)
+        dprintf( 2, "[subpage-storm] ml2331 host page %#lx: 1000 access violations raised to the guest, %llu of them false "
+                    "(their 4 KB page allows the access): most were %s (MADEIRA_SUBPAGE_FIX=%d)\n", (unsigned long)host_page,
+                 (unsigned long long)nf, nf * 2 > n ? "false" : "genuine", ios_subpage_fix_on );
 }

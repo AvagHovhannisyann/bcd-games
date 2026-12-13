@@ -61,7 +61,8 @@ int main( void )
         CHECK( r.verdict == SPF_EMULATE && r.stricter == 0x4 && (r.why & SPF_WHY_TRAP),
                "write to an RW page beside a trapped code page: false, emulate (sibling 2 stricter, trap)" );
         r = run( v, 1, HR, -1, BASE + 0x30BD, 1, SPF_NEED_WRITE, SPF_POLICY_UNION );
-        CHECK( r.verdict == SPF_RELAX, "same under union: relax" );
+        CHECK( r.verdict == SPF_EMULATE && (r.why & SPF_WHY_TRAP),
+               "same under union: still emulate (relaxing would make FEX's write-protected code page writable)" );
         r = run( v, 1, HR, -1, BASE + 0x2010, 8, SPF_NEED_WRITE, SPF_POLICY_INTERSECT );
         CHECK( r.verdict == SPF_GENUINE && r.refuse == SPF_REFUSE_READONLY && r.bad_addr == BASE + 0x2010,
                "write to the trapped page itself: genuine (FEX's own SMC fault, not ours)" );
@@ -140,11 +141,42 @@ int main( void )
     /* --- strategy after the switches and the thrash guard --- */
     {
         struct spf_result e = { SPF_EMULATE, 0, 0, 1, SPF_WHY_READONLY, 1 }, g = { SPF_EMULATE, 0, 0, 1, SPF_WHY_GUARD, 1 },
-                          x = { SPF_RELAX, 0, 0, 0, 0, 1 };
+                          x = { SPF_RELAX, 0, 0, 0, 0, 1 }, tr = { SPF_EMULATE, 0, 0, 1, SPF_WHY_TRAP | SPF_WHY_READONLY, 1 };
         CHECK( spf_strategy( &e, 1, 0 ) == SPF_EMULATE && spf_strategy( &e, 0, 0 ) == SPF_RELAX, "emulate off: emulate -> relax" );
         CHECK( spf_strategy( &g, 0, 0 ) == -1, "emulate off beside a guard: left alone" );
+        CHECK( spf_strategy( &tr, 0, 0 ) == -1 && spf_strategy( &tr, 1, 0 ) == SPF_EMULATE,
+               "emulate off beside FEX-protected code: left alone (relaxing would hide code writes from FEX)" );
         CHECK( spf_strategy( &x, 1, 1 ) == SPF_EMULATE && spf_strategy( &x, 1, 0 ) == SPF_RELAX && spf_strategy( &x, 0, 1 ) == SPF_RELAX,
                "volatile page: relax -> emulate (when emulation is on)" );
+    }
+
+    /* --- which faults are page faults (ESR) --- */
+    CHECK( spf_esr_page_fault( 0 ), "esr: unknown (0) is judged" );
+    CHECK( spf_esr_page_fault( 0x9200004F ) && spf_esr_page_fault( 0x92000007 ) && spf_esr_page_fault( 0x9000000B ) &&
+           spf_esr_page_fault( 0x9600004C ),
+           "esr: data abort with a permission, translation or access-flag status is judged" );
+    CHECK( !spf_esr_page_fault( 0x92000061 ) && !spf_esr_page_fault( 0x92000050 ) && !spf_esr_page_fault( 0x8200000F ) &&
+           !spf_esr_page_fault( 0x92000003 ),
+           "esr: alignment (0x21), external abort, instruction abort, address-size fault: left alone" );
+
+    /* --- retry limit --- */
+    {
+        static struct spf_retry rt[SPF_RETRY_TRACK];
+        uint64_t k = spf_retry_key( 7, 0x1000, BASE ), k2 = spf_retry_key( 8, 0x1000, BASE );
+        for (i = 0, n = 0; i < SPF_RETRY_LIMIT + 3; i++) n = spf_retry_note( rt, k, 5000 );
+        CHECK( n == SPF_RETRY_LIMIT + 3, "retry: %u resumes counted within the window", SPF_RETRY_LIMIT + 3 );
+        CHECK( spf_retry_note( rt, k2, 5000 ) == 1, "retry: another thread at the same pc and address counts apart" );
+        CHECK( spf_retry_note( rt, k, 5000 + SPF_RETRY_WINDOW_MS ) == 1, "retry: a new window starts over" );
+        /* a storm of one-off retries (64 new keys between two refaults of a livelock) does not hide the livelock */
+        for (i = 0, n = 0; i < 3 * SPF_RETRY_LIMIT && n <= SPF_RETRY_LIMIT; i++)
+        {
+            unsigned j;
+            n = spf_retry_note( rt, k, 6000 );
+            n = spf_retry_note( rt, k, 6000 );
+            for (j = 0; j < SPF_RETRY_TRACK; j++) spf_retry_note( rt, spf_retry_key( 1000 * i + j, 0x2000, BASE ), 6000 );
+        }
+        CHECK( n > SPF_RETRY_LIMIT && i <= SPF_RETRY_LIMIT / 2 + 1,
+               "retry: a livelock reaches the limit while one-off retries fill the table (n=%u after %u rounds)", n, i );
     }
 
     /* --- toggles --- */
@@ -175,6 +207,7 @@ int main( void )
     CHECK( n == SPF_DIAG_PER_PAGE, "log cap: %u [subpage-diag] lines per host page", SPF_DIAG_PER_PAGE );
     CHECK( spf_summary_due( t, 10000, 5000 ) && !spf_summary_due( t, 12000, 5000 ) && spf_summary_due( t, 15001, 5000 ),
            "summary: once per 5 s" );
+    CHECK( spf_slot_get( t, 0 ) == NULL, "slot: host page 0 gets none (0 marks a free slot)" );
     for (i = 0; i < SPF_TABLE; i++) spf_slot_get( t, 0x100000000ull + (uint64_t)i * 0x4000 );
     CHECK( spf_slot_get( t, 0x900000000ull ) == NULL && t->pages_full >= 1, "table full: no slot (statistics only), no crash" );
 

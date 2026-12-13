@@ -1,9 +1,10 @@
 #!/bin/bash
 # ml2331: builds the sub-page self-test (tests/subpage/subpage_selftest.c) with llvm-mingw:
 #   bcd-subpage-test-x64.exe  x86-64  -> app/Madeira/arm64ec-windows (a session's C:\windows\system32)
-# bcd.cfg `env.MADEIRA_SUBPAGE_SELFTEST = 1` starts it instead of the game for one launch (WineProcessBridge.m); it writes
-# `[subpage-test] ...` lines into the session log. The program is freestanding (no C runtime) and imports kernel32 only; the
-# source's sha256 is stamped into it, so tests/host/check-subpage-fix.py can tell when the tracked binary is older than the source.
+# bcd.cfg `env.MADEIRA_SUBPAGE_SELFTEST = 1` starts it instead of the game at every launch while the line is there
+# (WineProcessBridge.m); it writes `[subpage-test] ...` lines into the session log. The program is freestanding (no C runtime)
+# and imports kernel32 only; the source's sha256 is stamped into it, so tests/host/check-subpage-fix.py can tell when the tracked
+# binary is older than the source.
 # A build that fails keeps the tracked program (a warning, not a failure). Run from the repository root.
 set -u
 R="$(pwd)"

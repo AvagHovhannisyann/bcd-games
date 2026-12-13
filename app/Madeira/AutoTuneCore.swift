@@ -277,6 +277,10 @@ struct AutoTuneLogFacts: Codable, Equatable {
     /// setup, T3P8HK). Such a run is no session of the game: nothing in it is a failure of the game's settings. A batch that
     /// never ended (Batman: Arkham City's .NET setup) is not this: its hang is scored as before.
     var installsOver: Bool { installsOnly && installsEnded }
+    /// ml2331: env.MADEIRA_SUBPAGE_SELFTEST made the app start BCD's sub-page self-test (bcd-subpage-test-x64.exe) in place of the game
+    /// ("[subpage-test] ml2331 MADEIRA_SUBPAGE_SELFTEST=1: starting bcd-subpage-test-x64.exe instead of ...", WineProcessBridge.m, into this
+    /// log before Wine starts). The game never ran: the self-test's own faults and its exit after a few seconds are not the game's.
+    var subpageSelftest = false
     /// The Wine process ended with exit code 0 ("[WineProc] Wine exited with code 0 (caught by longjmp)"). What the log shows after it is
     /// teardown: a worker thread that was still running when the modules were unmapped faults (Shade: Wrath of Angels, 2Y4GAX and TK5QJY, the
     /// game had presented for 75 s and the app scored a crash). Faults and error exits counted before this line stay crash evidence; after it
@@ -871,6 +875,8 @@ final class AutoTuneLogScanner {
     private static let mSessionPartial: [UInt8] = [0x20, 0x70, 0x61, 0x72, 0x74, 0x69, 0x61, 0x6C, 0x3D, 0x31, 0x20]   // " partial=1 " as bytes: tools/autotune-fixture.py keeps every line a literal matches
     private static let mInstallsOnly = Array("this session runs only the one-time installs".utf8)
     private static let mInstallsEnded = Array("[dock-installers] end succeeded=".utf8)
+    /// ml2331: see AutoTuneLogFacts.subpageSelftest.
+    private static let mSubpageSelftest = Array("[subpage-test] ml2331 MADEIRA_SUBPAGE_SELFTEST=".utf8)
     /// Window titles that read like an error and are not one. GameMaker's runner creates a hidden form named "Error Messages"
     /// at start, long before the game's own window (Hotline Miami, logs 339R82 and 1VPXSG, lines 1913 and 1919 of 12,400);
     /// counted as the game's error box it made a game that ended itself with exit 0 a "crash".
@@ -1117,6 +1123,7 @@ final class AutoTuneLogScanner {
         if !facts.monoMissing, S.find(l, S.mMscoreeErr) != nil, S.find(l, S.mMonoMissing) != nil { facts.monoMissing = true }
         if !facts.installsOnly, S.find(l, S.mInstallsOnly) != nil { facts.installsOnly = true }
         if !facts.installsEnded, S.find(l, S.mInstallsEnded) != nil { facts.installsEnded = true }
+        if !facts.subpageSelftest, S.find(l, S.mSubpageSelftest) != nil { facts.subpageSelftest = true }
         if facts.dialogs.count < 4, S.find(l, S.mWinName) != nil, let t = S.find(l, S.mText) {
             let start = t + S.mText.count
             var end = start
@@ -1203,6 +1210,8 @@ enum AutoTuneEngine {
         // Night round 2026-11-11 (agent G2 S8; BlueField SM3JHE, VW6TV2): BCD asked the debugger for the JIT pool, none answered and the start
         // ended before Wine did: nothing in this run is the game's (it was scored "inconclusive at stage 0" and the line said "kept ...").
         if f.wineNeverStarted { return "inconclusive" }
+        // ml2331: the app ran BCD's sub-page self-test in place of the game (AutoTuneLogFacts.subpageSelftest): nothing in this run is the game's.
+        if f.subpageSelftest { return "inconclusive" }
         // madeira-bcd (round 624, E1): in a Dock session an error box after the game's steam_api found no running Steam is a failure at any
         // stage (Portal 2 HZE5E9: "Engine Error: Steam is not running", a black window presenting behind it, scored "ran"). Dock only: the
         // Rockstar launcher's own probe of an Epic start prints the same line and an "Error" box and is left as it was (VX8ZZ0, YZZFYA, PA6PEB).

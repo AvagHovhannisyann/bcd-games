@@ -14,7 +14,8 @@ This build adds:
 - a small self-test program you can run instead of the game.
 
 **The fix is off unless you switch it on** (one line in `bcd.cfg`, below). It has not run on a real iPad yet, so for now it stays away
-from every other game. Auto-tune also switches it on by itself after a session that shows the problem.
+from every other game. Auto-tune also switches it on by itself after a game session that shows the problem (a self-test run does
+not count).
 
 ## 1. Install
 
@@ -40,7 +41,7 @@ Install that build the way you installed the last one (sideload the new file ove
 In the log, look for lines that start with `[subpage-test]`. The last one should read:
 
 ```
-[subpage-test] rev=ml2331 pid=... RESULT PASS 16/16 (2 GAP: known 16 KB host page limit, not a failure)
+[subpage-test] rev=ml2331 pid=... RESULT PASS 17/17 (2 GAP: known 16 KB host page limit, not a failure)
 ```
 
 - **PASS**: that check worked.
@@ -67,7 +68,9 @@ Start the game that showed the black screen. The log shows the fix working when:
 - near the start there is a line `[subpage-fix] ml2331 fix=1 ...` (the switch was read);
 - there are lines `[subpage-fix] ml2331 #1 emulated a ...`, or `[subpage-diag] ml2331 summary ...` lines that count "emulated" or
   "relaxed" (the fix completed accesses);
-- there is **no** `[subpage-storm]` line (that line means 1,000 false errors still reached the game);
+- there is **no** `[subpage-storm]` line that ends in `most were false (MADEIRA_SUBPAGE_FIX=1)`. A `[subpage-storm]` line means one
+  16 KB block sent 1,000 "you may not" errors to the game, and it says how many of them were false. `most were genuine` means errors
+  that Windows would give too, so that line is not this problem;
 - `detach-wait: presents=` is followed by a number above 0 (the game drew pictures).
 
 ## 4. What to send back

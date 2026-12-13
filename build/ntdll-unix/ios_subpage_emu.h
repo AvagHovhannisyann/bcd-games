@@ -26,8 +26,18 @@
  *
  * The access itself goes through `mem`, a pointer the caller chose: a temporary second mapping of the same physical
  * pages (mach_vm_remap, not a copy) with the protection the access needs, so the guest address keeps its protection
- * and no other thread ever sees the sibling pages opened up. Aligned accesses of 1/2/4/8 bytes are single-copy atomic (one host access
- * of that size); the LSE read-modify-write forms use host atomics on `mem`, so they stay atomic against other threads.
+ * and no other thread ever sees the sibling pages opened up. `mem` keeps the guest address's offset within its host page.
+ *
+ * Single-copy atomicity is kept as the host CPU gives it to the instruction itself. Apple cores implement FEAT_LSE2:
+ * a load/store whose bytes all lie within one 16-byte aligned window is single-copy atomic, aligned or not, and so is
+ * an LDP/STP of two X registers at a 16-byte aligned address (FEX relies on this for unaligned x86 accesses, which
+ * x86 makes atomic within a cache line).
+ * So an access of 1/2/4/8 bytes within a 16-byte window is ONE host load/store of that width (inline asm: the compiler
+ * can neither split nor widen it), a 16-byte access at a 16-byte aligned address is ONE LDP/STP of two X registers, and
+ * a pair (LDP/STP) whose bytes lie within a 16-byte window is one host access as a whole. Only an access that crosses
+ * a 16-byte boundary, which the hardware does not make atomic either, is split (bytewise; a 16-byte element into two
+ * 8-byte halves first). The LSE read-modify-write forms use host atomics on `mem`, so they stay atomic against other
+ * threads; misaligned ones are declined (spx_execute returns 0), see there.
  *
  * No Wine type, no Mach type, no libc call: async-signal-safe, and tests/host/check-subpage-fix.py compiles it on its own.
  */
@@ -83,6 +93,7 @@ typedef struct spx_insn
     uint8_t  repl;     /* LD1R */
     uint8_t  vbytes;   /* LD1/ST1: register width in bytes (8 or 16) */
     uint8_t  postreg;  /* post-index by register Rm (ST1/LD1) */
+    uint8_t  xstore;   /* SPX_EXCL: a store-exclusive (STXR/STLXR/STXP/STLXP; L = 0) */
     int64_t  imm;      /* immediate offset (pre-index/offset) or post-index increment */
     uint32_t len;      /* total bytes accessed */
 } spx_insn;
@@ -225,12 +236,20 @@ static int spx_decode( uint32_t insn, spx_insn *d )
         unsigned o2 = (insn >> 23) & 1, L = (insn >> 22) & 1, o1 = (insn >> 21) & 1, o0 = (insn >> 15) & 1;
         unsigned rt2 = (insn >> 10) & 31;
         d->rs = (insn >> 16) & 31;
-        /* exclusives: kind, base and length only (the caller judges the pages, then relaxes instead of emulating) */
-        if (!o2 && !o1) { d->esize = d->len = 1u << size; d->kind = SPX_EXCL; return d->kind; }   /* LDXR/STXR family */
+        /* exclusives: kind, base, length and direction only (the caller judges the pages, then relaxes instead of
+         * emulating) */
+        if (!o2 && !o1)                                                                            /* LDXR/STXR family */
+        {
+            d->esize = d->len = 1u << size;
+            d->xstore = !L;
+            d->kind = SPX_EXCL;
+            return d->kind;
+        }
         if (!o2 && o1 && (size & 2))                                                               /* LDXP/STXP family */
         {
             d->esize = (size & 1) ? 8 : 4;
             d->len = 2u * d->esize;
+            d->xstore = !L;
             d->kind = SPX_EXCL;
             return d->kind;
         }
@@ -363,8 +382,9 @@ static inline void spx_set_base( spx_regs *r, unsigned n, uint64_t val )
 /* Effective address of the first byte accessed (DC ZVA: of the zeroed block, given its size). */
 static uint64_t spx_address( const spx_insn *d, const spx_regs *r, unsigned zva_bytes )
 {
-    uint64_t base = spx_base( r, d->rn );
-    if (d->kind == SPX_ZVA) return base & ~(uint64_t)(zva_bytes - 1);
+    uint64_t base;
+    if (d->kind == SPX_ZVA) return spx_xget( r, d->rn ) & ~(uint64_t)(zva_bytes - 1);   /* DC ZVA's Xt: 31 is XZR */
+    base = spx_base( r, d->rn );
     if (d->regoff)
     {
         uint64_t m = spx_xget( r, d->rm );
@@ -386,69 +406,181 @@ static inline uint32_t spx_length( const spx_insn *d, unsigned zva_bytes )
     return d->kind == SPX_ZVA ? zva_bytes : d->len;
 }
 
-/* Whether the instruction needs write permission (stores, atomics, CAS even when it compares unequal, DC ZVA). */
+/* Whether the instruction needs write permission (stores, atomics, CAS even when it compares unequal, DC ZVA,
+ * store-exclusives). */
 static inline int spx_writes( const spx_insn *d )
 {
-    return d->kind == SPX_STORE || d->kind == SPX_RMW || d->kind == SPX_CAS || d->kind == SPX_CASP || d->kind == SPX_ZVA;
+    return d->kind == SPX_STORE || d->kind == SPX_RMW || d->kind == SPX_CAS || d->kind == SPX_CASP || d->kind == SPX_ZVA ||
+           (d->kind == SPX_EXCL && d->xstore);
 }
 
 /* ----------------------------------------------------------------- memory ---------------------------------------- */
+
+/* Test hook: tests/host/subpage/emu_diff.c defines it to count the host accesses (single = one host instruction of
+ * `bytes`, else a bytewise copy) and checks that an access within a 16-byte window is never split. */
+#ifndef SPX_NOTE_HOST_ACCESS
+#define SPX_NOTE_HOST_ACCESS(bytes, single) ((void)0)
+#endif
 
 static inline void spx_copy( uint8_t *dst, const uint8_t *src, unsigned n )
 {
     for (unsigned i = 0; i < n; i++) dst[i] = src[i];
 }
 
-/* One access of n bytes at p: a single host access when aligned (single-copy atomic), bytewise otherwise. */
+static inline __uint128_t spx_mask128( unsigned bytes )
+{
+    return bytes >= 16 ? ~(__uint128_t)0 : (((__uint128_t)1 << (bytes * 8)) - 1);
+}
+
+/* Do the n bytes at p lie within one 16-byte aligned window? (`mem` keeps the guest address's offset within the host
+ * page, so the answer is the same as for the guest address.) */
+static inline int spx_in16( const uint8_t *p, unsigned n )
+{
+    return ((uintptr_t)p & 15) + n <= 16;
+}
+
+/* ONE host load/store of n (1, 2, 4, 8) bytes at p, which need not be aligned; and one LDP/STP of two X registers at a
+ * 16-byte aligned p. Inline asm, so each is exactly one instruction (single-copy atomic under FEAT_LSE2 when the bytes
+ * lie within a 16-byte window, as spx_ld_n/spx_ld_e only call them). Elsewhere (host builds of the tests) plain
+ * volatile accesses. */
+#if defined(__aarch64__) || defined(__arm64__)
+static inline uint64_t spx_ld_one( const uint8_t *p, unsigned n )
+{
+    uint32_t w;
+    uint64_t x;
+    switch (n)
+    {
+    case 1: __asm__ __volatile__( "ldrb %w0, [%1]" : "=r"(w) : "r"(p) : "memory" ); return w;
+    case 2: __asm__ __volatile__( "ldrh %w0, [%1]" : "=r"(w) : "r"(p) : "memory" ); return w;
+    case 4: __asm__ __volatile__( "ldr %w0, [%1]" : "=r"(w) : "r"(p) : "memory" ); return w;
+    default: __asm__ __volatile__( "ldr %x0, [%1]" : "=r"(x) : "r"(p) : "memory" ); return x;
+    }
+}
+
+static inline void spx_st_one( uint8_t *p, unsigned n, uint64_t v )
+{
+    uint32_t w = (uint32_t)v;
+    switch (n)
+    {
+    case 1: __asm__ __volatile__( "strb %w0, [%1]" : : "r"(w), "r"(p) : "memory" ); return;
+    case 2: __asm__ __volatile__( "strh %w0, [%1]" : : "r"(w), "r"(p) : "memory" ); return;
+    case 4: __asm__ __volatile__( "str %w0, [%1]" : : "r"(w), "r"(p) : "memory" ); return;
+    default: __asm__ __volatile__( "str %x0, [%1]" : : "r"(v), "r"(p) : "memory" ); return;
+    }
+}
+
+static inline __uint128_t spx_ld_16( const uint8_t *p )
+{
+    uint64_t lo, hi;
+    __asm__ __volatile__( "ldp %x0, %x1, [%2]" : "=r"(lo), "=r"(hi) : "r"(p) : "memory" );
+    return (__uint128_t)lo | ((__uint128_t)hi << 64);
+}
+
+static inline void spx_st_16( uint8_t *p, __uint128_t v )
+{
+    uint64_t lo = (uint64_t)v, hi = (uint64_t)(v >> 64);
+    __asm__ __volatile__( "stp %x0, %x1, [%2]" : : "r"(lo), "r"(hi), "r"(p) : "memory" );
+}
+#else
+typedef uint16_t __attribute__((aligned(1), may_alias)) spx_u16u;
+typedef uint32_t __attribute__((aligned(1), may_alias)) spx_u32u;
+typedef uint64_t __attribute__((aligned(1), may_alias)) spx_u64u;
+
+static inline uint64_t spx_ld_one( const uint8_t *p, unsigned n )
+{
+    switch (n)
+    {
+    case 1: return *(volatile const uint8_t *)p;
+    case 2: return *(volatile const spx_u16u *)p;
+    case 4: return *(volatile const spx_u32u *)p;
+    default: return *(volatile const spx_u64u *)p;
+    }
+}
+
+static inline void spx_st_one( uint8_t *p, unsigned n, uint64_t v )
+{
+    switch (n)
+    {
+    case 1: *(volatile uint8_t *)p = (uint8_t)v; return;
+    case 2: *(volatile spx_u16u *)p = (uint16_t)v; return;
+    case 4: *(volatile spx_u32u *)p = (uint32_t)v; return;
+    default: *(volatile spx_u64u *)p = v; return;
+    }
+}
+
+static inline __uint128_t spx_ld_16( const uint8_t *p )
+{
+    return (__uint128_t)spx_ld_one( p, 8 ) | ((__uint128_t)spx_ld_one( p + 8, 8 ) << 64);
+}
+
+static inline void spx_st_16( uint8_t *p, __uint128_t v )
+{
+    spx_st_one( p, 8, (uint64_t)v );
+    spx_st_one( p + 8, 8, (uint64_t)(v >> 64) );
+}
+#endif
+
+/* One access of n (1, 2, 4, 8) bytes at p: one host instruction of that width when the bytes lie within a 16-byte
+ * window (aligned or not), bytewise when they cross a 16-byte boundary. */
 static inline uint64_t spx_ld_n( const uint8_t *p, unsigned n )
 {
     uint64_t v = 0;
-    if (!((uintptr_t)p & (n - 1)))
-    {
-        switch (n)
-        {
-        case 1: return __atomic_load_n( (const uint8_t *)p, __ATOMIC_RELAXED );
-        case 2: return __atomic_load_n( (const uint16_t *)p, __ATOMIC_RELAXED );
-        case 4: return __atomic_load_n( (const uint32_t *)p, __ATOMIC_RELAXED );
-        case 8: return __atomic_load_n( (const uint64_t *)p, __ATOMIC_RELAXED );
-        }
-    }
+    if (spx_in16( p, n )) { SPX_NOTE_HOST_ACCESS( n, 1 ); return spx_ld_one( p, n ); }
+    SPX_NOTE_HOST_ACCESS( n, 0 );
     spx_copy( (uint8_t *)&v, p, n );
     return v;
 }
 
 static inline void spx_st_n( uint8_t *p, unsigned n, uint64_t v )
 {
-    if (!((uintptr_t)p & (n - 1)))
-    {
-        switch (n)
-        {
-        case 1: __atomic_store_n( (uint8_t *)p, (uint8_t)v, __ATOMIC_RELAXED ); return;
-        case 2: __atomic_store_n( (uint16_t *)p, (uint16_t)v, __ATOMIC_RELAXED ); return;
-        case 4: __atomic_store_n( (uint32_t *)p, (uint32_t)v, __ATOMIC_RELAXED ); return;
-        case 8: __atomic_store_n( (uint64_t *)p, v, __ATOMIC_RELAXED ); return;
-        }
-    }
+    if (spx_in16( p, n )) { SPX_NOTE_HOST_ACCESS( n, 1 ); spx_st_one( p, n, v ); return; }
+    SPX_NOTE_HOST_ACCESS( n, 0 );
     spx_copy( p, (const uint8_t *)&v, n );
 }
 
-/* An element of up to 16 bytes (16: two 8-byte halves). */
+/* An element of up to 16 bytes. 16 bytes: one LDP/STP of two X registers at a 16-byte aligned address, otherwise two
+ * 8-byte halves (each as spx_ld_n). */
 static inline __uint128_t spx_ld_e( const uint8_t *p, unsigned n )
 {
     if (n <= 8) return spx_ld_n( p, n );
+    if (!((uintptr_t)p & 15)) { SPX_NOTE_HOST_ACCESS( 16, 1 ); return spx_ld_16( p ); }
     return (__uint128_t)spx_ld_n( p, 8 ) | ((__uint128_t)spx_ld_n( p + 8, 8 ) << 64);
 }
 
 static inline void spx_st_e( uint8_t *p, unsigned n, __uint128_t v )
 {
     if (n <= 8) { spx_st_n( p, n, (uint64_t)v ); return; }
+    if (!((uintptr_t)p & 15)) { SPX_NOTE_HOST_ACCESS( 16, 1 ); spx_st_16( p, v ); return; }
     spx_st_n( p, 8, (uint64_t)v );
     spx_st_n( p + 8, 8, (uint64_t)(v >> 64) );
 }
 
-static inline __uint128_t spx_mask128( unsigned bytes )
+/* A pair of n-byte elements (LDP/STP, n = 4, 8 or 16): one host access of 2n bytes when the pair lies within a 16-byte
+ * window (FEAT_LSE2 makes LDP/STP single-copy atomic as a whole then), otherwise one access per element. */
+static inline void spx_ld_pair( const uint8_t *p, unsigned n, __uint128_t *a, __uint128_t *b )
 {
-    return bytes >= 16 ? ~(__uint128_t)0 : (((__uint128_t)1 << (bytes * 8)) - 1);
+    if (n <= 8 && spx_in16( p, 2 * n ))
+    {
+        __uint128_t v = spx_ld_e( p, 2 * n );
+        *a = v & spx_mask128( n );
+        *b = (v >> (n * 8)) & spx_mask128( n );
+        return;
+    }
+    *a = spx_ld_e( p, n );
+    *b = spx_ld_e( p + n, n );
+}
+
+static inline void spx_st_pair( uint8_t *p, unsigned n, __uint128_t a, __uint128_t b )
+{
+    a &= spx_mask128( n );
+    b &= spx_mask128( n );
+    if (n <= 8 && spx_in16( p, 2 * n ))
+    {
+        spx_st_e( p, 2 * n, a | (b << (n * 8)) );
+        return;
+    }
+    spx_st_e( p, n, a );
+    spx_st_e( p + n, n, b );
 }
 
 /* Read-modify-write of n bytes (aligned): returns the old value. */
@@ -551,7 +683,11 @@ static inline uint64_t spx_extend_load( const spx_insn *d, uint64_t raw )
 /* Perform the decoded access at `mem` (the host pointer for the guest address `addr`) and update the registers (loaded
  * values, base writeback). The PC is NOT advanced: the caller adds 4 once it decided to resume. Returns 1 on success,
  * 0 when the access cannot be performed here (SIMD state missing, misaligned atomic, unsupported kind): nothing was then
- * written to memory or to the registers. */
+ * written to memory or to the registers.
+ * Misaligned atomics are declined even within a 16-byte window, where FEAT_LSE2 hardware would complete them: the host
+ * atomics here need natural alignment. Declined: SPX_RMW (LD<op>/ST<op>/SWP, H/W/X) and SPX_CAS (CAS, H/W/X) at an
+ * address not aligned to the element size, SPX_CASP at an address not aligned to the pair size (8 for W, 16 for X).
+ * Plain and ordered loads/stores (LDAR/STLR/LDAPR/LDAPUR/STLUR included) are performed at any alignment. */
 static int spx_execute( const spx_insn *d, spx_regs *r, uint64_t addr, uint8_t *mem, unsigned zva_bytes )
 {
     unsigned i;
@@ -573,13 +709,13 @@ static int spx_execute( const spx_insn *d, spx_regs *r, uint64_t addr, uint8_t *
         }
         else if (d->simd)
         {
-            spx_st_e( mem, d->esize, r->v[d->rt] & spx_mask128( d->esize ) );
-            if (d->nregs == 2) spx_st_e( mem + d->esize, d->esize, r->v[d->rt2] & spx_mask128( d->esize ) );
+            if (d->nregs == 2) spx_st_pair( mem, d->esize, r->v[d->rt], r->v[d->rt2] );
+            else spx_st_e( mem, d->esize, r->v[d->rt] & spx_mask128( d->esize ) );
         }
         else
         {
-            spx_st_n( mem, d->esize, spx_xget( r, d->rt ) );
-            if (d->nregs == 2) spx_st_n( mem + d->esize, d->esize, spx_xget( r, d->rt2 ) );
+            if (d->nregs == 2) spx_st_pair( mem, d->esize, spx_xget( r, d->rt ), spx_xget( r, d->rt2 ) );
+            else spx_st_n( mem, d->esize, spx_xget( r, d->rt ) );
         }
         if (d->rel) spx_barrier();
         break;
@@ -608,15 +744,23 @@ static int spx_execute( const spx_insn *d, spx_regs *r, uint64_t addr, uint8_t *
         }
         else if (d->simd)
         {
-            __uint128_t a = spx_ld_e( mem, d->esize ), b = 0;
-            if (d->nregs == 2) b = spx_ld_e( mem + d->esize, d->esize );
+            __uint128_t a, b = 0;
+            if (d->nregs == 2) spx_ld_pair( mem, d->esize, &a, &b );
+            else a = spx_ld_e( mem, d->esize );
             r->v[d->rt] = a;
             if (d->nregs == 2) r->v[d->rt2] = b;
         }
         else
         {
-            uint64_t a = spx_extend_load( d, spx_ld_n( mem, d->esize ) ), b = 0;
-            if (d->nregs == 2) b = spx_extend_load( d, spx_ld_n( mem + d->esize, d->esize ) );
+            uint64_t a, b = 0;
+            if (d->nregs == 2)
+            {
+                __uint128_t ra, rb;
+                spx_ld_pair( mem, d->esize, &ra, &rb );
+                a = spx_extend_load( d, (uint64_t)ra );
+                b = spx_extend_load( d, (uint64_t)rb );
+            }
+            else a = spx_extend_load( d, spx_ld_n( mem, d->esize ) );
             if (d->acq) spx_barrier();
             spx_xset( r, d->rt, a );
             if (d->nregs == 2) spx_xset( r, d->rt2, b );

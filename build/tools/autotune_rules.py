@@ -15955,11 +15955,12 @@ RULES = [
         # 0x13a204000-0x13a207fff, "AV WRITE of 13A2070BD"): Windows protects memory per 4 KB page, iOS per 16 KB page. When the
         # program (or FEX's code-write trap) makes one 4 KB page stricter, the whole 16 KB host page may become stricter, and accesses
         # to its other three pages, which their own protection allows, fault and reach the game as access violations it never expects.
-        # build/ntdll-unix/ios_subpage_virt.h prints "[subpage-storm] ml2331" once a host page has passed 1000 such faults to the game,
-        # whatever MADEIRA_SUBPAGE_DIAG says, and names whether the 1000th was false (its 4 KB page allows the access). The line
-        # turns on the fix (ios_subpage_sig.h): such a fault is completed (the host page relaxed, or the single access performed) and
-        # not raised. Repeats on every start (noRetry). "none": the fix was already on.
-        "all": [s("[subpage-storm] ml2331", "the last was false", "(MADEIRA_SUBPAGE_FIX=0)")],
+        # build/ntdll-unix/ios_subpage_virt.h prints "[subpage-storm] ml2331" once 1000 access violations on one host page have
+        # reached the game, whatever MADEIRA_SUBPAGE_DIAG says, with how many of them were false (their 4 KB page allows the access)
+        # and "most were false" when more than half were. Only then does the line turn on the fix (ios_subpage_sig.h): such a fault
+        # is completed (the host page relaxed, or the single access performed) and not raised. Repeats on every start (noRetry).
+        # "none": the fix was already on.
+        "all": [s("[subpage-storm] ml2331", "most were false", "(MADEIRA_SUBPAGE_FIX=0)")],
         "none": [s("[subpage-storm] ml2331", "(MADEIRA_SUBPAGE_FIX=1)")],
         "reason": "The game kept getting access faults for memory it is allowed to use, because iOS protects memory in 16 KB "
                   "blocks and Windows in 4 KB pages; the line lets BCD complete those accesses instead of passing them to the game.",

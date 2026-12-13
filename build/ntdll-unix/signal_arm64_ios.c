@@ -10841,12 +10841,14 @@ static int ios_mach_deliver_guest_exception_inner( thread_t thread, arm_thread_s
             }
             if (st != STATUS_ACCESS_VIOLATION) goto dispatch;
             /* ml2331: a false sub-page fault (its 4 KB page allows the access, the 16 KB host page refused it) is
-             * resolved here, whatever the pc: retried after relaxing the host page, or emulated (pc + 4) */
+             * resolved here, whatever the pc: retried after relaxing the host page, or emulated (pc + 4). An access
+             * that runs into a guard page fires it: dispatched at once, like the GUARD_PAGE_VIOLATION above. */
             if (rec.ExceptionInformation[0] != EXCEPTION_EXECUTE_FAULT)
             {
                 int spr = ios_subpage_mach( thread, &mc, have_neon, &rec, thread_teb );
                 if (spr == IOS_SPF_EMULATED) { *state = mc.__ss; return 1; }
                 if (spr == IOS_SPF_RETRY) return 2;
+                if (spr == IOS_SPF_RAISE) goto dispatch;
             }
         }
     }
@@ -13839,7 +13841,8 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
         return;
     }
 #ifdef WINE_IOS
-    /* ml2331: a false sub-page fault: relaxed and retried, or emulated (pc + 4) */
+    /* ml2331: a false sub-page fault: relaxed and retried, or emulated (pc + 4). IOS_SPF_RAISE (a guard page fired,
+     * rec now says so) goes on like a declined fault: the system-call check, then the guest exception. */
     {
         int spr = ios_subpage_signal( context, &rec, "segv" );
         if (spr == IOS_SPF_EMULATED || spr == IOS_SPF_RETRY)
@@ -15926,6 +15929,7 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
             mach_vm_size_t rd_out = 0;
             uint64_t rd_buf = 0;
             kern_return_t rd_kr;
+            int spr;   /* ml2331 */
 
             vrec.NumberParameters = 2;
             vrec.ExceptionInformation[0] = EXCEPTION_READ_FAULT;  /* refined below if the insn is a store */
@@ -15953,14 +15957,13 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
             }
 
             /* ml2331: a false sub-page fault: relaxed and retried, or emulated (pc + 4). Before the system-call check below:
-             * a call that writes a buffer its 4 KB page allows must not fail either. */
+             * a call that writes a buffer its 4 KB page allows must not fail either. IOS_SPF_RAISE: the access ran into a
+             * guard page, which fired; vrec now says STATUS_GUARD_PAGE_VIOLATION and is raised after the system-call check. */
+            spr = ios_subpage_signal( bus_ctx, &vrec, "bus" );
+            if (spr == IOS_SPF_EMULATED || spr == IOS_SPF_RETRY)
             {
-                int spr = ios_subpage_signal( bus_ctx, &vrec, "bus" );
-                if (spr == IOS_SPF_EMULATED || spr == IOS_SPF_RETRY)
-                {
-                    ios_fixup_x18_for_return( bus_ctx );
-                    return;
-                }
+                ios_fixup_x18_for_return( bus_ctx );
+                return;
             }
 
             /* ajan11-wow64stack: the page cannot be repaired. If a system call is reading or writing it inside a __TRY (a
@@ -15969,6 +15972,12 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
             {
                 ios_fixup_x18_for_return( bus_ctx );
                 return;
+            }
+
+            if (spr == IOS_SPF_RAISE)   /* ml2331: raise the fired guard page as Windows does (the page is readable now) */
+            {
+                rec = vrec;
+                goto bus_fatal;
             }
 
             rd_kr = mach_vm_read_overwrite( mach_task_self(),

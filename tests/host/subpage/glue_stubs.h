@@ -71,7 +71,7 @@ static TEB *NtCurrentTeb( void ) { return &sim_teb; }
 /* ---- Mach ---- */
 typedef int kern_return_t, vm_prot_t, vm_inherit_t, boolean_t;
 typedef unsigned int natural_t, mach_msg_type_number_t, thread_t, mach_port_t;
-typedef uint64_t mach_vm_address_t, mach_vm_size_t;
+typedef uint64_t mach_vm_address_t, mach_vm_size_t, mach_vm_offset_t;
 typedef int *vm_region_recurse_info_t;
 typedef unsigned int *thread_state_t;
 #define KERN_SUCCESS 0
@@ -101,7 +101,7 @@ typedef struct { uint32_t numer, denom; } mach_timebase_info_data_t;
 
 struct __darwin_arm_thread_state64 { uint64_t __x[29], __fp, __lr, __sp, __pc; uint32_t __cpsr, __pad; };
 struct __darwin_arm_neon_state64 { __uint128_t __v[32]; uint32_t __fpsr, __fpcr; };
-struct __darwin_mcontext64 { struct { uint64_t far; uint32_t esr, exc; } __es;
+struct __darwin_mcontext64 { struct { uint64_t __far; uint32_t __esr, __exception; } __es;
                              struct __darwin_arm_thread_state64 __ss; struct __darwin_arm_neon_state64 __ns; };
 typedef struct { struct __darwin_mcontext64 *uc_mcontext; } sim_ucontext_t;
 #define ucontext_t sim_ucontext_t
@@ -210,7 +210,14 @@ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
     for (; i >= 0 && i <= last; i++) sim_set_host( i, sim_union_prot( i ) );
     return 0;
 }
+#ifdef PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP
+static pthread_mutex_t virtual_mutex = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;   /* recursive, as Wine's */
+#else
 static pthread_mutex_t virtual_mutex = PTHREAD_MUTEX_INITIALIZER;
+#endif
+static int process_exiting;
+static void mutex_lock( pthread_mutex_t *m ) { if (!process_exiting) pthread_mutex_lock( m ); }
+static void mutex_unlock( pthread_mutex_t *m ) { if (!process_exiting) pthread_mutex_unlock( m ); }
 struct file_view { void *base; size_t size; unsigned int protect; };
 static struct file_view sim_view;
 static struct file_view *find_view( const void *addr, size_t size )

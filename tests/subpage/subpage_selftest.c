@@ -14,7 +14,7 @@
  * the instruction run again. Exceptions outside the probes are not touched.
  *
  * Freestanding: no C runtime, kernel32 imports only, no stack frame above 4 KB.
- * Build: tools/build-subpage-selftest.sh (clang --target=x86_64-pc-windows-msvc + lld-link).
+ * Build: tools/build-subpage-selftest.sh (llvm-mingw: x86_64-w64-mingw32-clang).
  */
 
 typedef unsigned long long u64;
@@ -242,10 +242,14 @@ static u8 bss_area[0x14000];
 
 /* ---- the cases ------------------------------------------------------------------------------------------------ */
 
+/* the 8-byte slot of write i (0 to 999) in smc_case: ascending, each slot once, spread over 4 KB pages 1 to 3 */
+static u8 *smc_slot( u8 *hp, u32 i ) { return hp + 0x1000 + ((i * 0x3000u / 1000) & ~7u); }
+
 /* code in 4 KB page 0 of a host page, data in pages 1-3: the data writes must not fault, the code must change */
 static void smc_case( const char *name, u8 *hp )
 {
-    u32 old, v1, v2, i, bad = 0, data_before = prot_of( hp + 0x1000 ), data_after;
+    u32 old, v1, v2, i, bad = 0, lost = 0, data_before = prot_of( hp + 0x1000 ), data_after;
+    u64 v;
     s64 t0, t1;
 
     reset_exc();
@@ -261,16 +265,26 @@ static void smc_case( const char *name, u8 *hp )
     reset_exc();
     t0 = now_us();
     for (i = 0; i < 1000; i++)
-        bad |= (u32)probe_st8( hp + 0x1000 + ((i * 8) % 0x3000), 0x5a5a000000000000ull | i );
+        bad |= (u32)probe_st8( smc_slot( hp, i ), 0x5a5a000000000000ull | i );
     t1 = now_us();
-    begin_check2( name, ".data-writes-beside-code", v1 == 0x1111 && !bad && !n_exc );
-    put( " 1000 writes to the three sibling 4 KB pages" ); put_exc();
+    /* every value is read back: a store that raises nothing but lands in a copy of the page or at the wrong address
+     * is seen only here */
+    for (i = 0; i < 1000; i++)
+    {
+        v = 0;
+        bad |= (u32)probe_ld8( smc_slot( hp, i ), &v );
+        if (v != (0x5a5a000000000000ull | i)) lost++;
+    }
+    begin_check2( name, ".data-writes-beside-code", v1 == 0x1111 && !bad && !n_exc && !lost );
+    put( " 1000 writes to the three sibling 4 KB pages, each read back" ); put_exc(); put( " wrong_on_read_back=" ); put_u( lost );
     put( " us_per_write=" ); put_u( (u64)(t1 - t0) / 1000 ); put( "." ); put_u( ((u64)(t1 - t0) % 1000) / 100 );
     put( " first_call=" ); put_x( v1 );
     flush();
 
-    /* the data pages must still report what the program gave them (a written PAGE_WRITECOPY page reports
-     * PAGE_READWRITE, as on Windows). The code page is shown, not judged: FEX write-protects it to see code changes. */
+    /* the data pages must report what build 1009 reports for them, which is the protection the program gave them.
+     * Windows reports a written PAGE_WRITECOPY page as PAGE_READWRITE; this Wine tree never makes that change, so a
+     * WRITECOPY page that still reports PAGE_WRITECOPY after the writes passes (and so does PAGE_READWRITE).
+     * The code page is shown, not judged: FEX write-protects it to see code changes. */
     data_after = prot_of( hp + 0x1000 );
     begin_check2( name, ".guest-view", data_after == data_before || (data_before == PAGE_WRITECOPY && data_after == PAGE_READWRITE) );
     put( " VirtualQuery of a data page: " ); put_x( data_after ); put( " (before the test " ); put_x( data_before );
@@ -290,7 +304,7 @@ static void run( void )
 {
     u8 *base, *base2, *hp;
     u32 old, i, bad;
-    u64 v;
+    u64 v, v0, v3;
     char fix[16] = "unset", emu[16] = "unset", pol[16] = "unset";
 
     dbg_write = (dbg_write_fn)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "__wine_dbg_write" );
@@ -353,12 +367,17 @@ static void run( void )
     VirtualProtect( base + 0xE000, 0x1000, PAGE_READWRITE | PAGE_GUARD, &old );
     reset_exc();
     bad = (u32)probe_st8( base + 0xC020, 0x31 ) | (u32)probe_st8( base + 0xF020, 0x32 );
-    begin_check( "c.siblings-of-guard", !bad && !n_exc && (prot_of( base + 0xE000 ) & PAGE_GUARD) );
-    put( " stores to 4 KB pages 0 and 3 beside a guard page: no exception, the guard stays armed" ); put_exc();
+    /* both read back (on a 16 KB host the guard page leaves its whole host page without access: the loads go through the
+     * fix like the stores) */
+    v0 = v3 = 0;
+    bad |= (u32)probe_ld8( base + 0xC020, &v0 ) | (u32)probe_ld8( base + 0xF020, &v3 );
+    begin_check( "c.siblings-of-guard", !bad && !n_exc && v0 == 0x31 && v3 == 0x32 && (prot_of( base + 0xE000 ) & PAGE_GUARD) );
+    put( " stores to 4 KB pages 0 and 3 beside a guard page, read back: no exception, the guard stays armed" ); put_exc();
+    put( " read_back=" ); put_x( v0 ); put( " " ); put_x( v3 ); put( " (expected 0x31 0x32)" );
     put( " guard-page-prot=" ); put_x( prot_of( base + 0xE000 ) ); flush();
     reset_exc();
     bad = (u32)probe_ld8( base + 0xE040, &v );
-    begin_check( "c.guard-fires-once", !bad && n_exc == 1 && last_code == STATUS_GUARD_PAGE_VIOLATION &&
+    begin_check( "c.guard-fires-once", !bad && n_exc == 1 && last_code == STATUS_GUARD_PAGE_VIOLATION && last_info0 == 0 &&
                                        last_info1 == (u64)(base + 0xE040) );
     put( " read of the guard page: one STATUS_GUARD_PAGE_VIOLATION, then the read completes" ); put_exc(); flush();
     reset_exc();
@@ -366,6 +385,35 @@ static void run( void )
     begin_check( "c.after-guard", !bad && !n_exc && prot_of( base + 0xE000 ) == PAGE_READWRITE &&
                                   prot_of( base + 0xC000 ) == PAGE_READWRITE );
     put( " the page is plain PAGE_READWRITE afterwards, siblings unchanged" ); put_exc(); flush();
+
+    /* c (straddle): an 8-byte read that starts in a plain PAGE_READWRITE 4 KB page and ends in a PAGE_GUARD 4 KB page of the
+     * same 16 KB host page (host page 1 of base2, the guard on its 4 KB page 2). As on Windows: one
+     * STATUS_GUARD_PAGE_VIOLATION for the guard page (ExceptionInformation[0] = 0, [1] = the guard page's first byte), the
+     * guard is cleared, the read run again returns the bytes of both pages, and a second read raises nothing. */
+    {
+        u8 *g = base2 + 0x6000;
+        u64 lo = 0x8877665544332211ull, hi = 0xffeeddccbbaa9988ull, want = (lo >> 32) | (hi << 32), again = 0;
+        u32 guard_before, guard_after;
+
+        probe_st8( g - 8, lo );
+        probe_st8( g, hi );
+        VirtualProtect( g, 0x1000, PAGE_READWRITE | PAGE_GUARD, &old );
+        guard_before = prot_of( g );
+        reset_exc();
+        v = 0;
+        bad = (u32)probe_ld8( g - 4, &v );
+        guard_after = prot_of( g );
+        bad |= (u32)probe_ld8( g - 4, &again ) << 1;   /* not reset: a second exception shows as exceptions=2 */
+        begin_check( "c.straddle-into-guard", !bad && n_exc == 1 && last_code == STATUS_GUARD_PAGE_VIOLATION &&
+                                              last_info0 == 0 && last_info1 == (u64)g && v == want && again == want &&
+                                              guard_after == PAGE_READWRITE && prot_of( g - 0x1000 ) == PAGE_READWRITE );
+        put( " 8-byte read at 4 bytes before a guard page, in its host page: one STATUS_GUARD_PAGE_VIOLATION at the guard "
+             "page, then the read completes" ); put_exc();
+        put( " expected info1=" ); put_x( (u64)g ); put( " read=" ); put_x( v ); put( " again=" ); put_x( again );
+        put( " expected=" ); put_x( want ); put( " probes_failed=" ); put_u( bad );
+        put( " guard-page-prot before=" ); put_x( guard_before ); put( " after=" ); put_x( guard_after );
+        put( " sibling=" ); put_x( prot_of( g - 0x1000 ) ); flush();
+    }
 
     /* d: self-modifying code in 4 KB page 0 of host page 2, data in its siblings */
     smc_case( "d.smc-anon", base + 0x8000 );

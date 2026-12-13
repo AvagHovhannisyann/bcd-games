@@ -40493,13 +40493,13 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
         }
     }
 
+    if (!NT_ERROR( status ) && process == NtCurrentProcess() && ret && size_ptr)
+        ios_subpage_hist_note( 'A', *ret, *size_ptr, type, protect );   /* ml2331 */
     if (NT_ERROR( status ))
         ios_ntfail_alloc( "NtAllocateVirtualMemory", status, process, hint, want, type, protect, zero_bits, NULL, 0 );
     /* madeira-bcd (K7R, build 663): log only. Here, not at the end of the implementation, so that the answers the big-reserve path gives
      * before that end (jumbo-half, the holdbacks, the steering valve, the oversize serving itself) are seen too. */
     else if (process == NtCurrentProcess() && ret && size_ptr) ios_oversize_note_alloc( *ret, *size_ptr, type );
-    if (!NT_ERROR( status ) && process == NtCurrentProcess() && ret && size_ptr)
-        ios_subpage_hist_note( 'A', *ret, *size_ptr, type, protect );   /* ml2331 */
     return status;
 }
 
