@@ -242,6 +242,8 @@ build/dx-tests/
 # BCD's system tests (tools/build-systests.sh): the build directory is not committed; the 32-bit program is the one tracked file of the
 # i386 farm's folder (the fallback when a build has no llvm-mingw), the 64-bit one sits tracked in arm64ec-windows like the DirectX tests
 build/systests/
+# ml2331: the sub-page self-test's build directory (tools/build-subpage-selftest.sh); the program is tracked in arm64ec-windows.
+build/subpage-selftest/
 !app/Madeira/i386-windows/bcd-systest-x86.exe
 
 # 7-Zip (tools/build-7zip.py, round 603): the unpacked source and the object files; the two programs are tracked in arm64ec-windows

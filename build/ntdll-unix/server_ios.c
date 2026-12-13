@@ -4414,6 +4414,12 @@ NTSTATUS WINAPI NtContinueEx( CONTEXT *context, KCONTINUE_ARGUMENT *args )
     BOOL alertable;
 #ifdef WINE_IOS
     { extern void ios_tlswatch_rearm( const char * ); ios_tlswatch_rearm( "NtContinue" ); }
+    /* ml2331: [subpage-exc] -- where a handler that was just given an access violation continues (log only) */
+    if (context)
+    {
+        extern void ios_subpage_exc_continue( unsigned tid, uint64_t pc );
+        ios_subpage_exc_continue( HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ), context->Pc );
+    }
 #endif
 
     if ((UINT_PTR)args > 0xff)

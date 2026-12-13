@@ -34937,6 +34937,35 @@ enum AutoTuneBuiltInRules {
   "all": [
    {
     "has": [
+     "[subpage-storm] ml2331",
+     "the last was false",
+     "(MADEIRA_SUBPAGE_FIX=0)"
+    ]
+   }
+  ],
+  "evidence": [
+   "synthetic-subpage-false-fault-storm (ml2331's [subpage-storm] line on the black-screen hang of build 1009, iPad13,16: 237k access violations on one 16 KB host page)"
+  ],
+  "id": "subpage-false-fault-storm",
+  "lines": [
+   "env.MADEIRA_SUBPAGE_FIX = 1"
+  ],
+  "noRetry": true,
+  "none": [
+   {
+    "has": [
+     "[subpage-storm] ml2331",
+     "(MADEIRA_SUBPAGE_FIX=1)"
+    ]
+   }
+  ],
+  "priority": 12,
+  "reason": "The game kept getting access faults for memory it is allowed to use, because iOS protects memory in 16 KB blocks and Windows in 4 KB pages; the line lets BCD complete those accesses instead of passing them to the game."
+ },
+ {
+  "all": [
+   {
+    "has": [
      "[footprint] rev=ml358 phys="
     ]
    }

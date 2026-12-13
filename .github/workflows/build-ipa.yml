@@ -123,6 +123,12 @@ jobs:
       - name: Check the system tests
         run: python3 tests/host/check-systests.py
 
+      # madeira-bcd (ml2331): false guest access faults where a 4 KB Windows page allows an access its 16 KB iOS host page refused
+      # (build/ntdll-unix/ios_subpage_*.h, off unless env.MADEIRA_SUBPAGE_FIX = 1): the hooks' places, the decision layer's unit
+      # test, the instruction emulator against this Mac's CPU, and the self-test program bcd-subpage-test-x64.exe.
+      - name: Check the sub-page fault fix
+        run: python3 tests/host/check-subpage-fix.py
+
       # What those tests are told about the device and the engine (app/Madeira/BCDHostStatus.c, build/ntdll-unix/ios_host_status.h):
       # two small files in the prefix, only in the plain Windows desktop session; off, a session behaves as before.
       - name: Check the host status for the system tests
@@ -5319,6 +5325,12 @@ jobs:
       - name: Build the system test programs (x64 and x86)
         continue-on-error: true
         run: bash tools/build-systests.sh
+
+      # madeira-bcd (ml2331): the sub-page self-test (tests/subpage/subpage_selftest.c), bcd-subpage-test-x64.exe into arm64ec-windows,
+      # started instead of the game by env.MADEIRA_SUBPAGE_SELFTEST = 1. A build that fails keeps the tracked program.
+      - name: Build the sub-page self-test (bcd-subpage-test-x64.exe)
+        continue-on-error: true
+        run: bash tools/build-subpage-selftest.sh
 
       # BCD's runtime installer (bcd-runtimes/runtimes.c, round 603): bcd-runtimes-x64.exe into arm64ec-windows, after the farm. A build that
       # fails keeps the tracked program.

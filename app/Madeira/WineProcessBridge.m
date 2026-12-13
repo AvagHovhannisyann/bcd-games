@@ -2645,6 +2645,20 @@ static void *wine_process_thread(void *arg) {
         // Set MADEIRA_EXE=hello-x64.exe in env to launch the ARM64EC test path.
         const char *madeira_exe = getenv("MADEIRA_EXE");
         if (!madeira_exe || !*madeira_exe) madeira_exe = "cube.exe";
+        /* ml2331: env.MADEIRA_SUBPAGE_SELFTEST = 1 (bcd.cfg) starts BCD's sub-page self-test, bcd-subpage-test-x64.exe in
+         * arm64ec-windows (tests/subpage/subpage_selftest.c), instead of the program, at every launch while the line is
+         * there. Its results are the [subpage-test] lines of the session log. The program's arguments are not passed on.
+         * Off: "0", "off", "no", "false" or unset, as ntdll reads the same name (ios_subpage_fix.h spf_parse_bool). */
+        {
+            const char *spt = getenv("MADEIRA_SUBPAGE_SELFTEST");
+            if (spt && *spt && strcmp(spt, "0") && strcasecmp(spt, "off") && strcasecmp(spt, "no") && strcasecmp(spt, "false")) {
+                dprintf(STDERR_FILENO, "[subpage-test] ml2331 MADEIRA_SUBPAGE_SELFTEST=%s: starting bcd-subpage-test-x64.exe "
+                        "instead of %s (remove the line from bcd.cfg to start the program again)\n", spt, madeira_exe);
+                madeira_exe = "bcd-subpage-test-x64.exe";
+                setenv("MADEIRA_EXE", madeira_exe, 1);
+                unsetenv("MADEIRA_ARGS");
+            }
+        }
         // Heuristic: x86_64 guest exes (cube-x64, hello-x64, real games like
         // Thumper) need the arm64ec-windows bundle (ARM64EC hybrid system
         // DLLs that interop with FEX-translated x86_64 code). ARM64-native

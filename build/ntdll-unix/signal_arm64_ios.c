@@ -2023,6 +2023,10 @@ static int ios_fault_read_insn( uint64_t fault_pc, uint32_t *out )
     return 1;
 }
 
+/* ml2331: the sub-page fault fix, fault-path side: ios_subpage_mach (Mach exception server), ios_subpage_signal
+ * (bus_handler, segv_handler). One decision for every path, in ios_subpage_fix_fault. */
+#include "ios_subpage_sig.h"
+
 /* ctx-null-test:begin (tests/host/check-ctx-null.py compiles this region) */
 /* madeira-bcd (round 626, agent A1 S2; Tony Hawk's Pro Skater 1+2 HSDNPN, NK0SRY build 623, NZECAK build 578): GetThreadContext(handle,
  * NULL) and SetThreadContext(handle, NULL). Windows answers STATUS_ACCESS_VIOLATION (the call returns FALSE, ERROR_NOACCESS); the shipped
@@ -10836,6 +10840,14 @@ static int ios_mach_deliver_guest_exception_inner( thread_t thread, arm_thread_s
                 return 2;
             }
             if (st != STATUS_ACCESS_VIOLATION) goto dispatch;
+            /* ml2331: a false sub-page fault (its 4 KB page allows the access, the 16 KB host page refused it) is
+             * resolved here, whatever the pc: retried after relaxing the host page, or emulated (pc + 4) */
+            if (rec.ExceptionInformation[0] != EXCEPTION_EXECUTE_FAULT)
+            {
+                int spr = ios_subpage_mach( thread, &mc, have_neon, &rec, thread_teb );
+                if (spr == IOS_SPF_EMULATED) { *state = mc.__ss; return 1; }
+                if (spr == IOS_SPF_RETRY) return 2;
+            }
         }
     }
 
@@ -10886,6 +10898,7 @@ dispatch:
 
     frame_addr = ios_virtual_setup_exception_for_thread(
         (void *)(SP_sig(&uc) & ~15), sizeof(frame), &rec, teb );
+    if (frame_addr) ios_subpage_mach_raised( thread, pc, &rec );   /* ml2331: [subpage-exc] / [subpage-storm] */
     if (!frame_addr)
     {
         if (deliver_logs < 24)
@@ -13825,6 +13838,17 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 #endif
         return;
     }
+#ifdef WINE_IOS
+    /* ml2331: a false sub-page fault: relaxed and retried, or emulated (pc + 4) */
+    {
+        int spr = ios_subpage_signal( context, &rec, "segv" );
+        if (spr == IOS_SPF_EMULATED || spr == IOS_SPF_RETRY)
+        {
+            ios_fixup_x18_for_return( context );
+            return;
+        }
+    }
+#endif
     if (handle_syscall_fault( context, &rec ))
     {
 #ifdef WINE_IOS
@@ -15926,6 +15950,17 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                         siginfo->si_addr, pc);
                 ios_fixup_x18_for_return( bus_ctx );
                 return;
+            }
+
+            /* ml2331: a false sub-page fault: relaxed and retried, or emulated (pc + 4). Before the system-call check below:
+             * a call that writes a buffer its 4 KB page allows must not fail either. */
+            {
+                int spr = ios_subpage_signal( bus_ctx, &vrec, "bus" );
+                if (spr == IOS_SPF_EMULATED || spr == IOS_SPF_RETRY)
+                {
+                    ios_fixup_x18_for_return( bus_ctx );
+                    return;
+                }
             }
 
             /* ajan11-wow64stack: the page cannot be repaired. If a system call is reading or writing it inside a __TRY (a
