@@ -2,7 +2,9 @@
 # "Fork build: prepare for the files this public copy leaves out", which also sets BCD_FORK_BUILD=1; never
 # sourced in the owner's repository.
 #
-# Every bash step of build-ipa.yml then runs `python3 tests/host/check-*.py ...` through this function. The
+# Every bash step of build-ipa.yml then runs `python3 tests/host/check-*.py ...` through this function, and the six
+# verify tools the steps before packaging run (tools/check-optin-dlls-shipped.py, check-opengl-shipped.py,
+# check-vulkan-shipped.py, check-weak-libsystem.py, check-ios-runtime-symbols.py, check-availability-warnings.py). The
 # check runs exactly as before, with the same arguments. Only when it FAILS is
 # tools/fork-build/private_skip.py asked whether the failure comes from a file the public copy leaves out
 # (tools/export-public.py). If so the function prints "SKIPPED (private file missing in fork): ..." and
@@ -15,6 +17,9 @@ if [ "${BCD_FORK_BUILD:-}" = 1 ] && [ -n "${GITHUB_WORKSPACE:-}" ]; then
   python3() {
     case "${1:-}" in
       tests/host/check-*.py | ./tests/host/check-*.py | "$GITHUB_WORKSPACE"/tests/host/check-*.py) ;;
+      # the package's verify steps, as the workflow runs them (relative path only; no build script calls these)
+      tools/check-optin-dlls-shipped.py | tools/check-opengl-shipped.py | tools/check-vulkan-shipped.py | \
+      tools/check-weak-libsystem.py | tools/check-ios-runtime-symbols.py | tools/check-availability-warnings.py) ;;
       *) command python3 "$@"; return ;;
     esac
     local bcd_d bcd_rc=0
