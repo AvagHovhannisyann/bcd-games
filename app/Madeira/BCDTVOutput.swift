@@ -161,9 +161,11 @@ extension UIApplication {
 /// so TV mode works on iOS 27 SDK builds while keeping `Info.plist` for iOS 18–26.
 struct BCDTVAccessoryBridge: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> UIViewController {
+#if !BCD_NO_IOS27_SDK
         if #available(iOS 27.0, *) {
             return BCDTVAccessoryController()
         }
+#endif
         let vc = UIViewController()
         vc.view.isHidden = true
         vc.view.isUserInteractionEnabled = false
@@ -171,18 +173,25 @@ struct BCDTVAccessoryBridge: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
+#if !BCD_NO_IOS27_SDK
         if #available(iOS 27.0, *), let controller = uiViewController as? BCDTVAccessoryController {
             controller.syncAccessoryState()
         }
+#endif
     }
 
     static func dismantleUIViewController(_ uiViewController: UIViewController, coordinator: ()) {
+#if !BCD_NO_IOS27_SDK
         if #available(iOS 27.0, *), let controller = uiViewController as? BCDTVAccessoryController {
             controller.teardown()
         }
+#endif
     }
 }
 
+// madeira-bcd fork CI: built with an iOS SDK older than 27 (GitHub's runners top out at Xcode 26.6), the workflow turns the
+// `#if !BCD_NO_IOS27_SDK` lines into `#if false`, which leaves the iOS 27 accessory out; TV mode then works as on iOS 18-26 (Info.plist).
+#if !BCD_NO_IOS27_SDK
 @available(iOS 27.0, *)
 private final class BCDTVAccessoryController: UIViewController {
     private var registration: UISceneAccessoryRegistration?
@@ -232,3 +241,4 @@ private final class BCDTVAccessoryController: UIViewController {
         }
     }
 }
+#endif

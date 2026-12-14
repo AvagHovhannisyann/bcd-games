@@ -81,6 +81,22 @@ jobs:
             echo "::notice::selected $NEWEST"
           fi
 
+      # madeira-bcd fork AvagHovhannisyann/bcd-games only: app/Madeira/BCDTVOutput.swift's iOS 27 TV accessory needs the iOS 27
+      # SDK, and GitHub's runners top out at Xcode 26.6 (SDK 26.5). Below SDK 27 its `#if !BCD_NO_IOS27_SDK` blocks become
+      # `#if false` in this checkout only; the app then uses the Info.plist TV path it uses on iOS 18-26.
+      - name: Leave out the iOS 27 TV accessory on an older SDK (this fork)
+        if: github.repository == 'AvagHovhannisyann/bcd-games'
+        shell: bash
+        run: |
+          V=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iOS SDK $V"
+          if [ "${V%%.*}" -lt 27 ]; then
+            perl -pi -e 's/^#if !BCD_NO_IOS27_SDK$/#if false \/\/ BCD_NO_IOS27_SDK/' app/Madeira/BCDTVOutput.swift
+            N=$(grep -c '^#if false // BCD_NO_IOS27_SDK$' app/Madeira/BCDTVOutput.swift)
+            [ "$N" = 4 ] || { echo "::error::expected 4 BCD_NO_IOS27_SDK blocks, found $N"; exit 1; }
+            echo "::notice::iOS SDK $V: built without the iOS 27 TV accessory (TV mode as on iOS 18-26)"
+          fi
+
       # madeira-bcd FORK-ONLY: one build-number sequence across GitHub Actions
       # and the owner's Mac (owner's decision 2026-10-13). This build's number is
       # in docs/local-build/BUILD-NUMBER: the Mac's run.sh, or a cloud session
