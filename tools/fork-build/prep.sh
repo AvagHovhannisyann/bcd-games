@@ -77,6 +77,13 @@ early() {
     echo "Fork build: $sub ${sha:0:7} ($helper OVERLAY_BASE) is not in the public mirror; fetched from $url"
   done
 
+  # How late this machine wakes a waiting thread (evidence for timing-based host checks; never fails).
+  # Kept as $RUNNER_TEMP/fork-timer-probe: private_skip.py runs it again when a check fails.
+  local probe="${RUNNER_TEMP:-/tmp}/fork-timer-probe"
+  if cc -O1 -o "$probe" "$R/tools/fork-build/timer-probe.c" -pthread 2>/dev/null; then
+    echo "::notice title=Fork build: timer probe::$("$probe"); load $(sysctl -n vm.loadavg 2>/dev/null || cat /proc/loadavg 2>/dev/null)"
+  fi
+
   local lib=app/Madeira/d3d12/libmetalirconverter.dylib
   if [ ! -e "$R/$lib" ]; then
     replace "$R/build/madeira-d3d12/deps.sh" \

@@ -153,7 +153,17 @@ def main():
             print(f"fork build: {' '.join(argv)} is NOT skipped although a private file is missing ({why})", flush=True)
         # One short annotation naming the check (the step's own report is long and gets cut).
         tail = [l for l in (out + "\n" + err).splitlines() if l.strip()][-20:]
-        body = "\n".join([f"{' '.join(argv)} (exit {rc}; {why})", "--- last lines ---", *tail])
+        load = " ".join(f"{x:.2f}" for x in os.getloadavg()) if hasattr(os, "getloadavg") else "?"
+        probe = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "fork-timer-probe"
+        timing = ""
+        if probe.exists():   # how late this machine wakes a thread right now (tools/fork-build/timer-probe.c)
+            import subprocess
+            try:
+                timing = subprocess.run([str(probe)], capture_output=True, text=True, timeout=30).stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                pass
+        head = [f"{' '.join(argv)} (exit {rc}; {why}; load average {load})"] + ([timing] if timing else [])
+        body = "\n".join([*head, "--- last lines ---", *tail])
         print("::error title=check FAILED (not a private file)::"
               + body.replace("%", "%25").replace("\r", "").replace("\n", "%0A"), flush=True)
         return 1
