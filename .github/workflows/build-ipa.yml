@@ -23,6 +23,53 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # AvagHovhannisyann/bcd-games only: GitHub sometimes hands out no Apple-silicon Mac at all. The build job then waits about 15
+  # minutes and fails with "The job was not acquired by Runner of type hosted even after multiple attempts" before any step runs
+  # (it uses no time). This Linux job watches the build job of the same run attempt: once a Mac has started it, the watch ends;
+  # if it ended without ever getting a Mac (no runner, no steps), the watch starts this workflow again on the same branch
+  # (workflow_dispatch; the new run replaces this one through the concurrency group), up to 12 runs for one commit. Nothing is
+  # re-run after a build that ran: a build that fails for a real reason is not retried here.
+  mac-watch:
+    if: github.repository == 'AvagHovhannisyann/bcd-games'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      actions: write
+    steps:
+      - name: Start the build again if GitHub hands out no Mac
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+          SHA: ${{ github.sha }}
+          REF: ${{ github.ref_name }}
+        run: |
+          set -u
+          for i in $(seq 1 55); do
+            sleep 60
+            j=$(gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=20" \
+                  --jq '[.jobs[] | select(.name | startswith("build"))][0] // empty | "\(.status) \(.conclusion // "-") \((.steps // []) | length) \(.runner_name // "")"' || true)
+            [ -n "$j" ] || continue
+            # runner last: its name has spaces ("GitHub Actions 1000002151") and is "" for a job no Mac took
+            read -r st concl nsteps runner <<<"$j"
+            echo "$(date -u +%H:%M) build job: $st $concl runner=${runner:-none} steps=$nsteps"
+            if [ "$st" = in_progress ] && [ -n "$runner" ]; then echo "A Mac started the build; the watch ends."; exit 0; fi
+            if [ "$st" = completed ]; then
+              if [ -n "$runner" ] || [ "$nsteps" -gt 0 ]; then echo "The build ran ($concl); nothing to retry."; exit 0; fi
+              n=$(gh api "repos/$REPO/actions/runs?head_sha=$SHA&per_page=1" --jq .total_count)
+              if [ "$n" -ge 12 ]; then
+                echo "::error title=No Mac::GitHub handed out no Mac in $n runs for $SHA; not starting another."
+                exit 1
+              fi
+              echo "::notice title=No Mac this time::GitHub handed out no Mac (run $n for this commit); starting the build again."
+              gh api -X POST "repos/$REPO/actions/workflows/build-ipa.yml/dispatches" -f ref="$REF"
+              exit 0
+            fi
+          done
+          echo "The build job is still waiting for a Mac after the watch's hour; leaving it to GitHub."
+
   build:
     # madeira-bcd: runs only in the owner's repository; a fork's run is skipped.
     # AvagHovhannisyann/bcd-games: the owner of this fork builds here too (the unsigned IPA becomes an artifact; nothing is signed).
@@ -31,15 +78,15 @@ jobs:
     # macos-15 image tops out at Xcode 26.3 ("missing argument for parameter 'sessionRole'"); the macos-26 image has the newer
     # Xcodes. "Select newest Xcode" below still picks the newest one installed. The owner's repository keeps macos-15.
     # AvagHovhannisyann/bcd-games: GitHub's Apple-silicon Macs ran out ("The job was not acquired by Runner of type hosted even
-    # after multiple attempts" twice on 2026-12-14, "capacity constraints ... macOS arm64"). This fork therefore asks for two Macs
-    # from separate pools at once, the Apple-silicon macos-26 and the Intel macos-26-intel (the same Xcodes, 26.0.1-26.6), and
-    # whichever GitHub hands out builds the IPA; a leg that gets no Mac fails within minutes without using any time. The Intel leg
-    # keeps its own caches (BCD_CACHE_NS: its host tools are x86_64) and names its artifacts "-intel-mac-build"; the IPA it makes is
-    # the same arm64 iOS app. The owner's repository keeps one job, named "build", on macos-15 with the same cache keys as before.
+    # after multiple attempts", "capacity constraints ... macOS arm64", 2026-12-14). An Intel leg (macos-26-intel, its own caches
+    # via BCD_CACHE_NS and "-intel-mac-build" artifact names) was tried beside macos-26 in run 49321158486: its host checks ran
+    # about 4x slower and Homebrew's llvm install alone took over an hour, so it could not finish inside the 6-hour job limit and
+    # was dropped again. A Mac that is not handed out is retried by the mac-watch job below instead. The matrix and BCD_CACHE_NS
+    # stay (one entry each way). The owner's repository keeps one job, named "build", on macos-15 with the same cache keys as before.
     name: ${{ github.repository == 'AvagHovhannisyann/bcd-games' && format('build ({0})', matrix.runner) || 'build' }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(github.repository == 'AvagHovhannisyann/bcd-games' && '{"include":[{"runner":"macos-26","cache_ns":"","tag":""},{"runner":"macos-26-intel","cache_ns":"x64-","tag":"-intel-mac-build"}]}' || '{"include":[{"runner":"macos-15","cache_ns":"","tag":""}]}') }}
+      matrix: ${{ fromJSON(github.repository == 'AvagHovhannisyann/bcd-games' && '{"include":[{"runner":"macos-26","cache_ns":"","tag":""}]}' || '{"include":[{"runner":"macos-15","cache_ns":"","tag":""}]}') }}
     runs-on: ${{ matrix.runner }}
     env:
       BCD_CACHE_NS: ${{ matrix.cache_ns }}
