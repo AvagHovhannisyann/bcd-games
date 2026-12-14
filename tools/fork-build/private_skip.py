@@ -173,7 +173,8 @@ def main():
     tail = [l for l in (out + "\n" + err).splitlines() if l.strip()][-8:]
     for l in tail:
         print(f"    | {l}")
-    print(f"::warning title=SKIPPED (private file missing in fork)::{shown} -- missing: {', '.join(missing)}")
+    # No ::warning per check: GitHub keeps 50 annotations per job, and 20-odd of these crowded out the one error that stopped
+    # the build (run 49321158486). The step "Fork build: list the checks SKIPPED for private files" posts them all in one notice.
     for name in ("BCD_FORK_SKIPPED", "GITHUB_STEP_SUMMARY"):
         dest = os.environ.get(name)
         if dest:

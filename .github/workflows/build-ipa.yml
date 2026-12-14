@@ -5605,7 +5605,12 @@ jobs:
 
       # Round 624 (agent E2 S3): the step that builds the opt-in DLLs may fail without failing the build; a DLL a game list or an
       # auto-tune rule names in env.MADEIRA_OPTIN_DLLS (Glyphica's kernelbase-optin.dll, build 624) must not go missing silently.
+      # AvagHovhannisyann/bcd-games: in this fork a missing opt-in DLL (run 49321158486: an opt-in build failed, its error lost to
+      # GitHub's 50-annotation cap) does not stop the build before the IPA: the step still runs and prints what is missing, and
+      # "Fork build: fail the run for the checks that failed" fails the run at the end. The owner's repository stops here as before.
       - name: Verify the opt-in DLLs the lists and rules name
+        id: optin_verify
+        continue-on-error: ${{ github.repository == 'AvagHovhannisyann/bcd-games' }}
         run: python3 tools/check-optin-dlls-shipped.py app/Madeira/arm64ec-windows
 
       - name: Check guarded Wine device notification unregistration
@@ -6573,12 +6578,16 @@ jobs:
           fi
 
       # AvagHovhannisyann/bcd-games only: the host checks that FAILED (not for a private file) while the build kept going
-      # (BCD_FORK_KEEP_GOING, tools/fork-build/bash-env.sh). Runs after the IPA was kept, and fails the run when there are any.
+      # (BCD_FORK_KEEP_GOING, tools/fork-build/bash-env.sh), and the opt-in DLL verify step when it failed. Runs after the IPA was
+      # kept, and fails the run when there are any.
       - name: "Fork build: fail the run for the checks that failed"
         if: always() && github.repository == 'AvagHovhannisyann/bcd-games'
         shell: bash
         run: |
           f="${BCD_FORK_DEFERRED:-$RUNNER_TEMP/fork-deferred.txt}"
+          if [ "${{ steps.optin_verify.outcome }}" = failure ]; then
+            echo "Verify the opt-in DLLs the lists and rules name: an opt-in DLL is missing (tools/check-optin-dlls-shipped.py)" >> "$f"
+          fi
           if [ -s "$f" ]; then
             n=$(wc -l < "$f" | tr -d ' ')
             cat "$f"
