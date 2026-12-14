@@ -9,6 +9,10 @@
 #       public copy and cannot be fetched (Apple's agreement, a developer account's download). The conversion
 #       service is still built from its public headers (vendored, hash-checked); on the device it finds no
 #       library and every D3D12 pipeline fails with MADEIRA_IR_NO_DYLIB. D3D11, D3D9 and older are untouched.
+#     - tests/host/dxmt_base.py and fexpatch_eval.py evaluate the patch overlays on the commits they were written
+#       against (their OVERLAY_BASE), fetched from the submodule's origin when the shallow checkout lacks them.
+#       The owner's public mirrors (thebcd69/bcd-dxmt, bcd-fex) do not hold those two commits; their public
+#       upstreams do (willfaust/dxmt, willfaust/FEX). They are fetched from there, so those checks run in full.
 #   prep.sh app     just before Xcode archives the app (after every source check has read the source as it is):
 #     - Send Log and Send Feedback post to the owner's log service (bcd-logs/, not in the public copy). Their
 #       address becomes https://log-upload-off.invalid/ (".invalid" never resolves), so a send fails at once
@@ -57,6 +61,20 @@ early() {
     if [ ${#dropped[@]} -gt 0 ]; then
       skipped "SKIPPED (private file missing in fork): $sums lines for ${dropped[*]} (Markdown the public copy leaves out; not a build input). Every other file in $d is still checked."
     fi
+  done
+
+  # The overlay base commits the host checks start from, from the public upstream when the mirror lacks them.
+  local sub helper url sha
+  for spec in "dxmt tests/host/dxmt_base.py https://github.com/willfaust/dxmt.git" \
+              "FEX tests/host/fexpatch_eval.py https://github.com/willfaust/FEX.git"; do
+    read -r sub helper url <<<"$spec"
+    sha=$(sed -nE "s/^OVERLAY_BASE = '([0-9a-f]{40})'.*/\1/p" "$R/$helper")
+    [ -n "$sha" ] || { echo "prep.sh: no OVERLAY_BASE in $helper" >&2; exit 1; }
+    if git -C "$R/$sub" cat-file -e "$sha^{commit}" 2>/dev/null; then continue; fi
+    if git -C "$R/$sub" fetch -q --depth=1 origin "$sha" 2>/dev/null; then continue; fi
+    git -C "$R/$sub" fetch -q --depth=1 "$url" "$sha"
+    git -C "$R/$sub" cat-file -e "$sha^{commit}"
+    echo "Fork build: $sub ${sha:0:7} ($helper OVERLAY_BASE) is not in the public mirror; fetched from $url"
   done
 
   local lib=app/Madeira/d3d12/libmetalirconverter.dylib
