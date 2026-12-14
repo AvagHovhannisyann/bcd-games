@@ -53,13 +53,29 @@ cases = [
     ("an absent non-private file is not skipped", "",
      f"FileNotFoundError: [Errno 2] No such file or directory: '{ws}/build/out/thing.o'",
      ["tests/host/check-fex-hostpage-track.py"], False),
-    ("absent private path read by the check, failure says missing", "", "worker.js is missing",
-     ["tests/host/check-log-upload.py"], True),
-    ("absent private path read by the check, failure says something else", "", "AssertionError: 2 != 3",
+    ("a private path only mentioned is not enough", "PASS: docs/VULKAN.md names the key", "AssertionError: 2 != 3",
      ["tests/host/check-log-upload.py"], False),
+    ("a missing compiler is not a private file", "ok   reads docs/VULKAN.md",
+     "FileNotFoundError: [Errno 2] No such file or directory: 'swiftc'", ["tests/host/check-kk-lsfg.py"], False),
+    ("a listed check failing some other way is not skipped", "",
+     "FileNotFoundError: [Errno 2] No such file or directory: 'swiftc'", ["tests/host/check-vulkan-bcd.py"], False),
+    ("a check's own missing-file message counts", "FAIL: docs/EA.md is missing", "", ["tests/host/check-ea.py"], True),
     ("a missing check is not skipped", "",
      f"python3: can't open file '{ws}/tests/host/check-nope.py': [Errno 2] No such file or directory",
      ["tests/host/check-nope.py"], False),
+]
+cases += [
+    ("another FAIL line blocks the skip", "FAIL the block compiles on the host",
+     f"FileNotFoundError: [Errno 2] No such file or directory: '{ws}/docs/BINARIES-WOW64.md'",
+     ["tests/host/check-system32-x86-tools.py"], False),
+    ("a FAIL line naming the absent file is its own", "FAIL docs/STEAM_DESKTOP.md describes it\nFAILED: 1", "",
+     ["tests/host/check-steam-desktop.py"], True),
+    ("a listed FAIL line is explained", "FAIL the DLL folder is ignored, the folder's README is tracked, and the app bundles the vulkan folder", "",
+     ["tests/host/check-vulkan-bcd.py"], True),
+    ("a listed check with another FAIL line is not skipped",
+     "FAIL the DLL folder is ignored, the folder's README is tracked, and the app bundles the vulkan folder\nFAIL: the frame counter", "",
+     ["tests/host/check-vulkan-bcd.py"], False),
+    ("a check not listed and naming nothing is not skipped", "FAIL docs are fine", "", ["tests/host/check-steam-dlc.py"], False),
 ]
 for name, out, err, argv, want in cases:
     missing, _ = ps.decide(1, out, err, argv)

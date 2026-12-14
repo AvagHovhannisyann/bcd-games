@@ -11,13 +11,15 @@ FAILED:
 
     private_skip.py <exit code> <stdout file> <stderr file> <check> [its arguments...]
 
-It exits 0 after printing "SKIPPED (private file missing in fork): <check> ..." when
-  - the failure's own output names a private path that is absent, or
-  - the check's source (or a tests/host helper it imports) names an absent private path and the failure
-    reads as a missing file, or
-  - tools/fork-build/private-checks.txt lists the check with a private path that is absent.
-Otherwise it exits 1 and the failure stands. It never runs for a check that passed, and never in the
-owner's repository (the wrapper is only installed when BCD_FORK_BUILD=1).
+It exits 0 after printing "SKIPPED (private file missing in fork): <check> ..." only when both hold:
+  - a private file is reported missing: a line of the failure reports a missing file and names an absent
+    private path (FileNotFoundError, "can't open file", "... is missing", ...), or the check is listed in
+    tools/fork-build/private-checks.txt with an absent private path and the FAIL line that absence causes
+    is there (for a check whose failure does not name the file);
+  - every FAIL line the check printed comes from such a file: it names one, or private-checks.txt gives it.
+A check that merely mentions a private file, or fails for any other reason (a compiler, a tool, a wrong
+result, any other FAIL line), is not skipped: it exits 1 and the failure stands. It never runs for a
+check that passed, and never in the owner's repository (the wrapper is only installed when BCD_FORK_BUILD=1).
 """
 import ast
 import os
@@ -91,50 +93,51 @@ def absent_private(paths):
     return sorted({p.rstrip("/.") for p in paths if is_private(p.rstrip("/.")) and not (ROOT / p).exists()})
 
 
-def check_sources(check):
-    """The check's own text and that of the tests/host helpers it imports."""
-    path = ROOT / check
-    try:
-        src = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    texts = [src]
-    for mod in set(re.findall(r"^\s*(?:from|import)\s+([A-Za-z_][A-Za-z0-9_]*)", src, re.M)):
-        helper = path.parent / f"{mod}.py"
-        if helper.is_file() and helper != path:
-            texts.append(helper.read_text(encoding="utf-8", errors="replace"))
-    return "\n".join(texts)
-
-
 def listed(check):
-    """tools/fork-build/private-checks.txt: `<check> <private path> -- <why>` per line."""
+    """tools/fork-build/private-checks.txt, for a check whose failure does not name the file it lacks:
+    `<check> <private path> | <the start of the FAIL line its absence causes>` per line."""
     f = ROOT / "tools" / "fork-build" / "private-checks.txt"
     out = []
     if f.exists():
         for line in f.read_text(encoding="utf-8").splitlines():
             line = line.split("#", 1)[0].strip()
-            if not line:
+            if not line or "|" not in line:
                 continue
-            parts = line.split(None, 2)
-            if len(parts) >= 2 and parts[0] == check:
-                out.append(parts[1])
+            head, fail_text = (x.strip() for x in line.split("|", 1))
+            parts = head.split()
+            if len(parts) == 2 and parts[0] == check:
+                out.append((parts[1], fail_text))
     return out
 
 
+FAIL_LINE = re.compile(r"^\s*FAIL\b[:\s]*(.*)$")
+
+
 def decide(rc, out, err, argv):
+    """(absent private paths, why) when the failure is theirs alone, else ([], why not)."""
     check = argv[0][2:] if argv[0].startswith("./") else argv[0]
     check = check.replace(str(ROOT) + "/", "")
-    failure = out + "\n" + err
-    named = absent_private(candidates(failure))
-    if named:
-        return named, "named in the check's failure"
-    read = absent_private(candidates(check_sources(check)))
-    if read and MISSING_WORDS.search(failure):
-        return read, "read by the check, whose failure reports a missing file"
-    lst = absent_private(listed(check))
-    if lst:
-        return lst, "listed in tools/fork-build/private-checks.txt"
-    return [], ""
+    lines = (out + "\n" + err).splitlines()
+    fails = [m.group(1) for m in map(FAIL_LINE.match, lines) if m]
+    # A listed entry counts only when its path is absent AND its FAIL line is there.
+    entries = [(p, txt) for p, txt in listed(check)
+               if is_private(p) and not (ROOT / p).exists() and any(f.startswith(txt) for f in fails)]
+    # What counts as the file being missing: a line that reports a missing file and names it (a PASS line, or a
+    # message that merely mentions a doc, does not), or an entry of private-checks.txt whose path is absent.
+    named = absent_private(set().union(set(), *[candidates(l) for l in lines if MISSING_WORDS.search(l)]))
+    missing = sorted(set(named) | {p for p, _ in entries})
+    if not missing:
+        return [], "no absent private file is reported"
+    # Every FAIL line must come from those files: it names one, or private-checks.txt gives its text.
+    for l in lines:
+        m = FAIL_LINE.match(l)
+        if not m:
+            continue
+        if absent_private(candidates(l)) or any(m.group(1).startswith(txt) for _, txt in entries):
+            continue
+        return [], f"another failure: {l.strip()[:200]}"
+    why = "its failure reports the file missing" if named else "listed in tools/fork-build/private-checks.txt"
+    return missing, why
 
 
 def main():
@@ -146,6 +149,8 @@ def main():
     argv = sys.argv[4:]
     missing, why = decide(rc, out, err, argv)
     if not missing:
+        if why.startswith("another failure"):
+            print(f"fork build: {' '.join(argv)} is NOT skipped although a private file is missing ({why})", flush=True)
         return 1
     shown = " ".join(argv)
     line = f"SKIPPED (private file missing in fork): {shown} -- missing: {', '.join(missing)} ({why}; exit {rc})"
