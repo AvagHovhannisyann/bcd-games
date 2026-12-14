@@ -67,6 +67,23 @@ jobs:
         with:
           submodules: recursive
 
+      # AvagHovhannisyann/bcd-games only (fork build mode, BCD_FORK_BUILD=1): this repository is the owner's public copy,
+      # which leaves out private files (tools/export-public.py: the log service bcd-logs/, docs/, research/, three log tools,
+      # Apple's converter library, most Markdown). From here on a host check (python3 tests/host/check-*.py) still runs as
+      # before; only when it FAILS because one of those files is absent does it print "SKIPPED (private file missing in
+      # fork): ..." instead of stopping the build (tools/fork-build/bash-env.sh, private_skip.py). Every other failure stops
+      # the build as before. prep.sh early: see its header. Nothing here runs in the owner's repository.
+      - name: "Fork build: prepare for the files this public copy leaves out"
+        if: github.repository == 'AvagHovhannisyann/bcd-games'
+        shell: bash
+        run: |
+          echo "BCD_FORK_BUILD=1" >> "$GITHUB_ENV"
+          echo "BCD_FORK_SKIPPED=$RUNNER_TEMP/fork-skipped.txt" >> "$GITHUB_ENV"
+          : > "$RUNNER_TEMP/fork-skipped.txt"
+          cat tools/fork-build/bash-env.sh >> "$BASH_ENV"
+          BCD_FORK_BUILD=1 python3 tools/fork-build/selftest.py
+          BCD_FORK_BUILD=1 BCD_FORK_SKIPPED="$RUNNER_TEMP/fork-skipped.txt" bash tools/fork-build/prep.sh early
+
       # ContentView.swift uses glassEffect(.regular, in:), which needs the
       # iOS 26 SDK. The runner defaults to Xcode 16.4 (iOS 18.5), so pick the
       # newest Xcode installed rather than whatever xcode-select points at.
@@ -6339,6 +6356,14 @@ jobs:
           echo "::notice::$(xcrun swift --version 2>&1 | grep -m1 'Swift version')"
           python3 tools/stikjit-interface-compat.py app/Frameworks/StikJIT.xcframework
 
+      # AvagHovhannisyann/bcd-games only: Send Log and Send Feedback post to the owner's log service, which is not part of
+      # the public copy; in this build they fail at once with "server not found" (tools/fork-build/prep.sh app). Logs are
+      # still written to Documents, which the Files app shows. After every source check, before Xcode compiles the app.
+      - name: "Fork build: turn off sending logs to the owner's service"
+        if: github.repository == 'AvagHovhannisyann/bcd-games'
+        shell: bash
+        run: bash tools/fork-build/prep.sh app
+
       - name: Archive (unsigned)
         shell: bash
         run: |
@@ -6507,6 +6532,21 @@ jobs:
           name: build-logs
           path: "*.log"
           if-no-files-found: ignore
+
+      # AvagHovhannisyann/bcd-games only: every check the fork build mode skipped, in one place (and in the run's summary).
+      - name: "Fork build: list the checks SKIPPED for private files"
+        if: always() && github.repository == 'AvagHovhannisyann/bcd-games'
+        shell: bash
+        run: |
+          f="${BCD_FORK_SKIPPED:-$RUNNER_TEMP/fork-skipped.txt}"
+          if [ -s "$f" ]; then
+            n=$(wc -l < "$f" | tr -d ' ')
+            cat "$f"
+            body=$(python3 -c 'import sys; print(sys.stdin.read().replace("%","%25").replace("\r","").replace("\n","%0A"))' < "$f")
+            echo "::notice title=Fork build: $n SKIPPED (private file missing in fork)::$body"
+          else
+            echo "Fork build: nothing was skipped"
+          fi
 
       - name: Dump first build errors (on failure)
         if: failure()
