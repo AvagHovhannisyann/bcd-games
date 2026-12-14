@@ -13,7 +13,7 @@ ml2331 adds:
   `[subpage-storm]`, which is always printed.
 - **One fix function** for every path that can raise such a fault: the Mach exception server, `bus_handler` and `segv_handler`. It runs
   once Wine's own fault handling (`virtual_handle_fault`) has refused the access. On the signal paths that is before their system-call,
-  re-heal and alignment handling, which still see every fault the fix leaves alone. It is off by default (`MADEIRA_SUBPAGE_FIX`).
+  re-heal and alignment handling, which still see every fault the fix leaves alone. It is on by default; `MADEIRA_SUBPAGE_FIX=0` turns it off.
 - **A self-test program** (`bcd-subpage-test-x64.exe`, started by `MADEIRA_SUBPAGE_SELFTEST`).
 - **An auto-tune rule** keyed on `[subpage-storm]`.
 - **Host tests** (`tests/host/check-subpage-fix.py`), run in CI.
@@ -152,17 +152,16 @@ settings.
 
 | Toggle | Default | Meaning |
 |---|---|---|
-| `MADEIRA_SUBPAGE_FIX` | **0** | Master switch. 0 behaves exactly as build 1009, apart from the log lines. |
+| `MADEIRA_SUBPAGE_FIX` | 1 | Master switch. 0 behaves exactly as build 1009, apart from the log lines. |
 | `MADEIRA_SUBPAGE_EMULATE` | 1 | Strategy E beside a stricter sibling. 0 relaxes instead; beside a guard page or FEX-protected code it then raises the fault as build 1009 did. |
 | `MADEIRA_SUBPAGE_POLICY` | intersect | `intersect`: never weaken a stricter sibling. `union`: relax across read-only, no-access and write-watch siblings; beside a guard page or FEX-protected code, emulate as `intersect` does. |
 | `MADEIRA_SUBPAGE_DIAG` | 1 | `[subpage-diag]`/`[subpage-prot]`/`[subpage-exc]`. `[subpage-storm]` is printed regardless. |
 | `MADEIRA_SUBPAGE_SELFTEST` | 0 | The app starts `bcd-subpage-test-x64.exe` instead of the program. |
 | `MADEIRA_FEX_SMC` | unset | `mtrack` or `full` sets `FEX_SMCCHECKS` when that is unset. Any other word is ignored and logged; FEX itself silently takes unknown words as `none`. |
 
-The task asked for `MADEIRA_SUBPAGE_FIX` to default to 1. It ships as 0 because none of this has run on a device yet. Once the self-test
-passes on the iPad and the game runs, flipping it is a one-line change: `spf_parse_bool( getenv( "MADEIRA_SUBPAGE_FIX" ), 0 )` in
-`ios_subpage_virt.h`, plus the catalog row's default. Until then auto-tune turns it on per game, after a session with the fix off that
-printed a `[subpage-storm]` line saying most of its 1000 faults were false. A self-test session is not scored.
+`MADEIRA_SUBPAGE_FIX` defaults to 1, as the task asked. Auto-tune still turns it on for a game whose session ran with the fix off
+(`env.MADEIRA_SUBPAGE_FIX = 0`) and printed a `[subpage-storm]` line saying most of its 1000 faults were false. A self-test session is
+not scored.
 
 `MADEIRA_FEX_TRACK_HOSTPAGE` and `MADEIRA_FEX_SMC_AUTO_FULL` (sections 7.5 and 7.3.5) are FEX-side changes. FEX's `CLAUDE.md` forbids
 AI-generated code in that project, so they are specified for a human in `FEX-SPEC.md` and not implemented. The unix-side fix covers

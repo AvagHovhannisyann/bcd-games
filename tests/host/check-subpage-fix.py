@@ -152,7 +152,7 @@ check("the relax holds virtual_mutex by trylock and checks the pages it judged; 
             "set_page_vprot_bits", "mprotect_range", "mutex_unlock( &virtual_mutex );"))
 check("NtContinueEx reports the outcome of the first access violations ([subpage-exc])", "ios_subpage_exc_continue(" in srv)
 
-for name, default in (("MADEIRA_SUBPAGE_FIX", "0"), ("MADEIRA_SUBPAGE_EMULATE", "1"), ("MADEIRA_SUBPAGE_DIAG", "1"),
+for name, default in (("MADEIRA_SUBPAGE_FIX", "1"), ("MADEIRA_SUBPAGE_EMULATE", "1"), ("MADEIRA_SUBPAGE_DIAG", "1"),
                       ("MADEIRA_SUBPAGE_SELFTEST", "0")):
     check("%s is a literal getenv with default %s" % (name, default),
           'spf_parse_bool( getenv( "%s" ), %s )' % (name, default) in hv)

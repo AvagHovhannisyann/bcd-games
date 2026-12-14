@@ -45,7 +45,7 @@ C_ASSERT( SPF_PROT_READ == VM_PROT_READ && SPF_PROT_WRITE == VM_PROT_WRITE && SP
 
 /* ---- switches (read once, before any guest thread runs) ------------------------------------------------------- */
 
-int ios_subpage_fix_on = 0;                        /* MADEIRA_SUBPAGE_FIX */
+int ios_subpage_fix_on = 1;                        /* MADEIRA_SUBPAGE_FIX */
 int ios_subpage_emulate_on = 1;                    /* MADEIRA_SUBPAGE_EMULATE */
 int ios_subpage_policy = SPF_POLICY_INTERSECT;     /* MADEIRA_SUBPAGE_POLICY */
 int ios_subpage_diag_on = 1;                       /* MADEIRA_SUBPAGE_DIAG */
@@ -57,7 +57,7 @@ static void ios_subpage_read_switches( void )
 {
     /* ml2331: resolve false sub-page access faults (a 4 KB page allows the access, its 16 KB host page refused it) instead
      * of raising them to the guest. 0 (default) keeps build 1009's behaviour; the diagnostics below still run. */
-    ios_subpage_fix_on = spf_parse_bool( getenv( "MADEIRA_SUBPAGE_FIX" ), 0 );
+    ios_subpage_fix_on = spf_parse_bool( getenv( "MADEIRA_SUBPAGE_FIX" ), 1 );
     /* ml2331: with the fix on, perform the single access (strategy E) when a sibling 4 KB page is stricter; 0 relaxes
      * the host page instead (the sibling's restriction is then not enforced; a guard page is never relaxed). */
     ios_subpage_emulate_on = spf_parse_bool( getenv( "MADEIRA_SUBPAGE_EMULATE" ), 1 );

@@ -6,6 +6,10 @@ name: Build Madeira IPA (unsigned)
 
 on:
   workflow_dispatch:
+  # AvagHovhannisyann/bcd-games (the owner's fork, 2026-12-14): every push to the ml2331 branch builds an unsigned IPA and keeps it
+  # as a downloadable artifact (see "Keep the unsigned IPA" below). GitHub only reads this trigger in this fork.
+  push:
+    branches: [claude/subpage-fault-fix-3oe4ea]
   # Paused while builds run on the owner's Mac (2026-10-13). To build on push
   # to main again, uncomment the three lines below.
   # push:
@@ -21,7 +25,8 @@ concurrency:
 jobs:
   build:
     # madeira-bcd: runs only in the owner's repository; a fork's run is skipped.
-    if: github.repository == 'thebcd69/madeira-bcd'
+    # AvagHovhannisyann/bcd-games: the owner of this fork builds here too (the unsigned IPA becomes an artifact; nothing is signed).
+    if: github.repository == 'thebcd69/madeira-bcd' || github.repository == 'AvagHovhannisyann/bcd-games'
     runs-on: macos-15
     # contents: write only so the token can see DRAFT releases, which is where
     # the Metal Shader Converter installer is kept (drafts are not public).
@@ -31,6 +36,30 @@ jobs:
       actions: read
     timeout-minutes: 360
     steps:
+      # AvagHovhannisyann/bcd-games: the Actions API cannot be read from the cloud sessions that maintain this fork, only check-run
+      # annotations. So every bash step of this job keeps its output and, when a command fails, posts the command and the last 80
+      # lines of its output as an ::error annotation. BASH_ENV is read by the step's own bash only (nested bash scripts skip it).
+      - name: Report failing commands as annotations
+        if: github.repository == 'AvagHovhannisyann/bcd-games'
+        shell: bash
+        run: |
+          T="$RUNNER_TEMP/bcd-errtrap.sh"
+          cat > "$T" <<'TRAP'
+          if [ -z "${BCD_STEP_PID:-}" ]; then
+            export BCD_STEP_PID=$$
+            BCD_STEP_LOG="$RUNNER_TEMP/step-$$.log"
+            exec > >(tee -a "$BCD_STEP_LOG") 2>&1
+            bcd_report() {
+              sleep 1
+              local body
+              body=$(tail -n 80 "$BCD_STEP_LOG" | python3 -c 'import sys; print(sys.stdin.read().replace("%","%25").replace("\r","").replace("\n","%0A"))')
+              echo "::error title=failed (exit $1) in $GITHUB_ACTION::$2%0A--- last output ---%0A$body"
+            }
+            trap 'bcd_report $? "$BASH_COMMAND"' ERR
+          fi
+          TRAP
+          echo "BASH_ENV=$T" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
         with:
           submodules: recursive
@@ -6410,6 +6439,7 @@ jobs:
       # A signing/upload failure is caught by the private-bucket gate below.
       - name: Sign for OTA install (private bucket)
         id: ota
+        if: github.repository == 'thebcd69/madeira-bcd'
         continue-on-error: true
         env:
           B2_KEY_ID: ${{ secrets.B2_KEY_ID }}
@@ -6432,10 +6462,23 @@ jobs:
       # private R2 bucket (the OTA step above). If that step did not succeed,
       # the build fails here instead of keeping the IPA somewhere public.
       - name: Check the IPA reached the private bucket
-        if: steps.ota.outcome != 'success'
+        if: github.repository == 'thebcd69/madeira-bcd' && steps.ota.outcome != 'success'
         run: |
           echo "::error::OTA signing/upload did not succeed: this build's IPA was not kept anywhere (no GitHub artifact by design)"
           exit 1
+
+      # AvagHovhannisyann/bcd-games (the fork owner's decision, 2026-12-14): the unsigned IPA is kept as an artifact for 7 days, to
+      # download on the iPad (github.com, signed in, the run's Summary page) and sideload. The upstream rule above (no artifact)
+      # still holds in thebcd69/madeira-bcd. Note: this fork is public, so anyone signed in to GitHub can download the artifact.
+      - name: Keep the unsigned IPA
+        if: github.repository == 'AvagHovhannisyann/bcd-games'
+        uses: actions/upload-artifact@v4
+        with:
+          name: BCD-0.1.${{ steps.bn.outputs.n }}-unsigned-ipa
+          path: build-out/Madeira-0.1.${{ steps.bn.outputs.n }}-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
 
       # Full logs as an artifact -- the annotations above are truncated, and
       # digging them out of the raw job log is painful.

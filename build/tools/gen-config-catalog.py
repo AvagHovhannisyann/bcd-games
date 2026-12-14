@@ -259,11 +259,11 @@ OVERLAY = {
                 "sources": ["tools/patch-dock-game-scm.py"]},
     # ml2331: false guest access faults from 4 KB Windows pages on 16 KB iOS host pages (build/ntdll-unix/ios_subpage_*.h).
     "env.MADEIRA_SUBPAGE_FIX": {"category": "Memory & JIT pool", "title": "Complete false 4 KB page faults (16 KB host pages)",
-                "kind": "bool", "default": "0", "sources": ["build/ntdll-unix/ios_subpage_virt.h"],
-                "note": "Default off (as build 1009). 1: an access that the program's own 4 KB page allows, and that faulted only because iOS "
-                        "protects memory in 16 KB blocks, is completed instead of reaching the game as an access violation: the 16 KB page is "
+                "kind": "bool", "default": "1", "sources": ["build/ntdll-unix/ios_subpage_virt.h"],
+                "note": "On by default: an access that the program's own 4 KB page allows, and that faulted only because iOS protects "
+                        "memory in 16 KB blocks, is completed instead of reaching the game as an access violation: the 16 KB page is "
                         "relaxed when no stricter neighbour needs protecting, otherwise BCD performs the one access. The protections a program "
-                        "reads back (VirtualQuery) do not change. Auto-tune adds it after a [subpage-storm] of such faults."},
+                        "reads back (VirtualQuery) do not change. 0: exactly as build 1009 (the faults reach the game)."},
     "env.MADEIRA_SUBPAGE_EMULATE": {"category": "Memory & JIT pool", "title": "4 KB page faults: perform the access beside a stricter page",
                 "kind": "bool", "default": "1", "sources": ["build/ntdll-unix/ios_subpage_virt.h"],
                 "note": "Only with env.MADEIRA_SUBPAGE_FIX = 1. On (default): when another 4 KB page of the same 16 KB block is stricter "
