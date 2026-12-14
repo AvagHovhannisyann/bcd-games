@@ -6519,6 +6519,7 @@ jobs:
       # download on the iPad (github.com, signed in, the run's Summary page) and sideload. The upstream rule above (no artifact)
       # still holds in thebcd69/madeira-bcd. Note: this fork is public, so anyone signed in to GitHub can download the artifact.
       - name: Keep the unsigned IPA
+        id: keep_ipa
         if: github.repository == 'AvagHovhannisyann/bcd-games'
         uses: actions/upload-artifact@v4
         with:
@@ -6527,6 +6528,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
+
+      # AvagHovhannisyann/bcd-games only: the IPA's download link as a notice (the job log is not readable from the cloud
+      # sessions that maintain this fork; annotations are).
+      - name: "Fork build: say where the IPA is"
+        if: github.repository == 'AvagHovhannisyann/bcd-games' && steps.keep_ipa.outputs.artifact-url != ''
+        shell: bash
+        run: echo "::notice title=IPA ready::${{ steps.keep_ipa.outputs.artifact-url }}"
 
       # Full logs as an artifact -- the annotations above are truncated, and
       # digging them out of the raw job log is painful.
