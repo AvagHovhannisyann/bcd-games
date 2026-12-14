@@ -88,7 +88,9 @@ if (ROOT / "tests/host/check-log-upload.py").exists() and not (ROOT / "bcd-logs/
         script.write_text(
             "python3 -c 'import sys; sys.exit(3)'; echo plain=$?\n"
             "python3 tests/host/check-nope.py 2>/dev/null; echo nope=$?\n"
-            "python3 tests/host/check-log-upload.py --require-swift >/dev/null 2>&1; echo private=$?\n")
+            "python3 tests/host/check-log-upload.py --require-swift >/dev/null 2>&1; echo private=$?\n"
+            "BCD_FORK_KEEP_GOING=1 BCD_FORK_DEFERRED=" + str(Path(t) / "deferred.txt") +
+            " bash -c 'python3 tests/host/check-nope.py >/dev/null 2>&1; echo kept=$?'\n")
         env = dict(os.environ, BCD_FORK_BUILD="1", GITHUB_WORKSPACE=str(ROOT), RUNNER_TEMP=t,
                    BASH_ENV=str(HERE / "bash-env.sh"), BCD_FORK_SKIPPED=str(Path(t) / "skipped.txt"),
                    GITHUB_STEP_SUMMARY="")
@@ -96,6 +98,9 @@ if (ROOT / "tests/host/check-log-upload.py").exists() and not (ROOT / "bcd-logs/
         expect("wrapper: other python3 untouched", "plain=3" in r.stdout, True)
         expect("wrapper: a real failure keeps its exit code", "nope=2" in r.stdout, True)
         expect("wrapper: private-file failure skipped", "private=0" in r.stdout, True)
+        expect("wrapper: keep going turns a failure into 0", "kept=0" in r.stdout, True)
+        deferred = (Path(t) / "deferred.txt").read_text() if (Path(t) / "deferred.txt").exists() else ""
+        expect("wrapper: keep going records the failure", deferred.startswith("tests/host/check-nope.py (exit 2)"), True)
         listed = (Path(t) / "skipped.txt").read_text() if (Path(t) / "skipped.txt").exists() else ""
         expect("wrapper: skip recorded", listed.startswith("SKIPPED (private file missing in fork): tests/host/check-log-upload.py"), True)
 

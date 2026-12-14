@@ -7,6 +7,10 @@
 # tools/fork-build/private_skip.py asked whether the failure comes from a file the public copy leaves out
 # (tools/export-public.py). If so the function prints "SKIPPED (private file missing in fork): ..." and
 # returns 0; otherwise it returns the check's own exit code. Any other python3 command is untouched.
+#
+# BCD_FORK_KEEP_GOING=1 (the fork owner's choice, 2026-12-14): a check that fails for any other reason is still
+# reported (an ::error annotation naming it) and written to BCD_FORK_DEFERRED, but the step goes on, so the build
+# reaches the IPA; the job's last step then fails the run and lists every such check. Nothing is skipped.
 if [ "${BCD_FORK_BUILD:-}" = 1 ] && [ -n "${GITHUB_WORKSPACE:-}" ]; then
   python3() {
     case "${1:-}" in
@@ -23,6 +27,11 @@ if [ "${BCD_FORK_BUILD:-}" = 1 ] && [ -n "${GITHUB_WORKSPACE:-}" ]; then
       bcd_rc=0
     fi
     rm -rf "${bcd_d:?}"
+    if [ "$bcd_rc" -ne 0 ] && [ "${BCD_FORK_KEEP_GOING:-}" = 1 ] && [ -n "${BCD_FORK_DEFERRED:-}" ]; then
+      echo "FAILED, build keeps going (fails at the end): $* (exit $bcd_rc)"
+      echo "$* (exit $bcd_rc)" >>"$BCD_FORK_DEFERRED"
+      bcd_rc=0
+    fi
     return "$bcd_rc"
   }
 fi

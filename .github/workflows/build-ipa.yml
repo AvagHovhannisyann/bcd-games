@@ -80,6 +80,10 @@ jobs:
           echo "BCD_FORK_BUILD=1" >> "$GITHUB_ENV"
           echo "BCD_FORK_SKIPPED=$RUNNER_TEMP/fork-skipped.txt" >> "$GITHUB_ENV"
           : > "$RUNNER_TEMP/fork-skipped.txt"
+          # The fork owner's choice: a failed host check does not stop the build; the last step fails the run and lists it.
+          echo "BCD_FORK_KEEP_GOING=1" >> "$GITHUB_ENV"
+          echo "BCD_FORK_DEFERRED=$RUNNER_TEMP/fork-deferred.txt" >> "$GITHUB_ENV"
+          : > "$RUNNER_TEMP/fork-deferred.txt"
           cat tools/fork-build/bash-env.sh >> "$BASH_ENV"
           BCD_FORK_BUILD=1 python3 tools/fork-build/selftest.py
           BCD_FORK_BUILD=1 BCD_FORK_SKIPPED="$RUNNER_TEMP/fork-skipped.txt" bash tools/fork-build/prep.sh early
@@ -6547,6 +6551,22 @@ jobs:
           else
             echo "Fork build: nothing was skipped"
           fi
+
+      # AvagHovhannisyann/bcd-games only: the host checks that FAILED (not for a private file) while the build kept going
+      # (BCD_FORK_KEEP_GOING, tools/fork-build/bash-env.sh). Runs after the IPA was kept, and fails the run when there are any.
+      - name: "Fork build: fail the run for the checks that failed"
+        if: always() && github.repository == 'AvagHovhannisyann/bcd-games'
+        shell: bash
+        run: |
+          f="${BCD_FORK_DEFERRED:-$RUNNER_TEMP/fork-deferred.txt}"
+          if [ -s "$f" ]; then
+            n=$(wc -l < "$f" | tr -d ' ')
+            cat "$f"
+            body=$(python3 -c 'import sys; print(sys.stdin.read().replace("%","%25").replace("\r","").replace("\n","%0A"))' < "$f")
+            echo "::error title=Fork build: $n check(s) FAILED (the build kept going)::$body"
+            exit 1
+          fi
+          echo "Fork build: no check failed"
 
       - name: Dump first build errors (on failure)
         if: failure()
