@@ -151,6 +151,11 @@ def main():
     if not missing:
         if why.startswith("another failure"):
             print(f"fork build: {' '.join(argv)} is NOT skipped although a private file is missing ({why})", flush=True)
+        # One short annotation naming the check (the step's own report is long and gets cut).
+        tail = [l for l in (out + "\n" + err).splitlines() if l.strip()][-20:]
+        body = "\n".join([f"{' '.join(argv)} (exit {rc}; {why})", "--- last lines ---", *tail])
+        print("::error title=check FAILED (not a private file)::"
+              + body.replace("%", "%25").replace("\r", "").replace("\n", "%0A"), flush=True)
         return 1
     shown = " ".join(argv)
     line = f"SKIPPED (private file missing in fork): {shown} -- missing: {', '.join(missing)} ({why}; exit {rc})"
