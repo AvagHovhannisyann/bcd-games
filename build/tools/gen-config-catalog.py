@@ -257,6 +257,33 @@ OVERLAY = {
                         "there), 0 (off) or -1 (failed), or game-scm-timeout=1. Set it in the game's own file; read when "
                         "the session starts.",
                 "sources": ["tools/patch-dock-game-scm.py"]},
+    # ml2331: false guest access faults from 4 KB Windows pages on 16 KB iOS host pages (build/ntdll-unix/ios_subpage_*.h).
+    "env.MADEIRA_SUBPAGE_FIX": {"category": "Memory & JIT pool", "title": "Complete false 4 KB page faults (16 KB host pages)",
+                "kind": "bool", "default": "1", "sources": ["build/ntdll-unix/ios_subpage_virt.h"],
+                "note": "On by default: an access that the program's own 4 KB page allows, and that faulted only because iOS protects "
+                        "memory in 16 KB blocks, is completed instead of reaching the game as an access violation: the 16 KB page is "
+                        "relaxed when no stricter neighbour needs protecting, otherwise BCD performs the one access. The protections a program "
+                        "reads back (VirtualQuery) do not change. 0: exactly as build 1009 (the faults reach the game)."},
+    "env.MADEIRA_SUBPAGE_EMULATE": {"category": "Memory & JIT pool", "title": "4 KB page faults: perform the access beside a stricter page",
+                "kind": "bool", "default": "1", "sources": ["build/ntdll-unix/ios_subpage_virt.h"],
+                "note": "Only with env.MADEIRA_SUBPAGE_FIX = 1. On (default): when another 4 KB page of the same 16 KB block is stricter "
+                        "(read-only, a guard page, the emulator's code-write trap), BCD performs the faulting access and that page stays "
+                        "protected. 0: the 16 KB block is made as permissive as its most permissive 4 KB page instead (a guard page is never "
+                        "relaxed)."},
+    "env.MADEIRA_SUBPAGE_POLICY": {"category": "Memory & JIT pool", "title": "4 KB page faults: stricter neighbours",
+                "kind": "choice", "default": "", "sources": ["build/ntdll-unix/ios_subpage_virt.h"],
+                "choices": [("", "Intersect: never weaken a stricter neighbour (default)"), ("union", "Union: relax unless a neighbour is a guard page")],
+                "note": "Only with env.MADEIRA_SUBPAGE_FIX = 1: how a false fault is completed when another 4 KB page of the same 16 KB block is "
+                        "stricter. Intersect (default) performs the one access; union relaxes the block as before, except beside a guard page."},
+    "env.MADEIRA_SUBPAGE_DIAG": {"category": "Memory & JIT pool", "title": "4 KB page fault reports in the log",
+                "kind": "bool", "default": "1", "sources": ["build/ntdll-unix/ios_subpage_virt.h"],
+                "note": "On (default): [subpage-diag] reports each access violation raised to a game (rate-limited: 20 per 16 KB block and a "
+                        "5-second summary), [subpage-prot] each protection change smaller than 16 KB and [subpage-exc] the first ten exceptions. "
+                        "0: only the one [subpage-storm] line remains."},
+    "env.MADEIRA_SUBPAGE_SELFTEST": {"category": "Memory & JIT pool", "title": "Run the 4 KB page self-test instead of the game",
+                "kind": "bool", "default": "0", "sources": ["app/Madeira/WineProcessBridge.m", "build/ntdll-unix/ios_subpage_virt.h"],
+                "note": "Default off. 1: every start runs BCD's self-test bcd-subpage-test-x64.exe instead of the program and writes "
+                        "[subpage-test] PASS/FAIL/GAP lines and a RESULT line to the log. Remove the line to start the program again."},
     "env.MADEIRA_X64_IMAGE_NOCOPY": {"category": "Memory & JIT pool", "title": "Pure-x64 images without a JIT-pool copy",
                 "kind": "bool", "default": "0",
                 "note": "Default off. 1: an x64-only image (not ARM64EC hybrid, not a Wine builtin) in a 64-bit "
@@ -3637,6 +3664,26 @@ OVERLAY = {
                 "note": "Default: the emulator write-protects the pages it translated code from and notices a store into them. Full also checks "
                         "stores into the block that is running, which a program that rewrites the bytes just ahead of itself needs: slower. "
                         "Auto-tune adds full when a game stopped inside such code (WRC 7). Read when a program starts."},
+    "env.MADEIRA_FEX_SMC": {"category": "x86 emulation (FEX)", "title": "Self-modifying code checks, checked spelling (MADEIRA_FEX_SMC)",
+                "kind": "choice", "default": "", "sources": ["build/ntdll-unix/ios_subpage_virt.h"],
+                "choices": [("", "Not set (env.FEX_SMCCHECKS or the emulator's default)"), ("mtrack", "mtrack (track translated pages)"),
+                            ("full", "full (also check the running block)")],
+                "note": "Sets env.FEX_SMCCHECKS to mtrack or full when that is not set itself; any other word is ignored and logged (FEX_SMCCHECKS "
+                        "takes it silently as none). Not a remedy for 4 KB page faults: full still write-protects code pages "
+                        "(env.MADEIRA_SUBPAGE_FIX is)."},
+    # ml2331, task 7.5: tools/patch-fex-ios-hostpage-track.py.
+    "env.MADEIRA_FEX_TRACK_HOSTPAGE": {"category": "x86 emulation (FEX)", "title": "Code-write tracking covers the whole 16 KB block",
+                "kind": "bool", "default": "1", "sources": ["tools/patch-fex-ios-hostpage-track.py"],
+                "note": "On (default): a write to a writable 4 KB page that shares its 16 KB block with code the emulator write-protects is "
+                        "handled by the emulator (it drops the code translated from that block and lets the write through) instead of "
+                        "reaching the game as an access violation. Logged as [fex-hostpage]. 0: only writes into the protected 4 KB page "
+                        "itself are handled, as before. Usually env.MADEIRA_SUBPAGE_FIX handles these writes first. Read when a program starts."},
+    "env.MADEIRA_FEX_SMC_AUTO_FULL": {"category": "x86 emulation (FEX)", "title": "Busy 16 KB code blocks: full code checks instead of write protection",
+                "kind": "bool", "default": "0", "sources": ["tools/patch-fex-ios-hostpage-track.py"],
+                "note": "Only with env.MADEIRA_FEX_TRACK_HOSTPAGE on. 1: a 16 KB block that takes more than 64 such writes in a second stops "
+                        "having its code write-protected, and the code translated from it checks itself as it runs (full self-modifying code "
+                        "checks for those pages only; [fex-hostpage] volatile). 0 (default): such a block keeps being handled write by write, "
+                        "which is correct but slower. Read when a program starts."},
     "env.FEX_X87REDUCEDPRECISION": {"category": "x86 emulation (FEX)", "title": "Fast 64-bit x87 math (FEX_X87REDUCEDPRECISION)",
                 "kind": "bool", "default": "1", "sources": ["app/Madeira/WineProcessBridge.m"],
                 "note": "FEX's reduced-precision x87 does floating point in 64 bits instead of x87's 80, which is faster. A 32-bit "

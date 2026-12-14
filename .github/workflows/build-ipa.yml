@@ -6,6 +6,10 @@ name: Build Madeira IPA (unsigned)
 
 on:
   workflow_dispatch:
+  # AvagHovhannisyann/bcd-games (the owner's fork, 2026-12-14): every push to the ml2331 branch builds an unsigned IPA and keeps it
+  # as a downloadable artifact (see "Keep the unsigned IPA" below). GitHub only reads this trigger in this fork.
+  push:
+    branches: [claude/subpage-fault-fix-3oe4ea]
   # Paused while builds run on the owner's Mac (2026-10-13). To build on push
   # to main again, uncomment the three lines below.
   # push:
@@ -19,10 +23,72 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # AvagHovhannisyann/bcd-games only: GitHub sometimes hands out no Apple-silicon Mac at all. The build job then waits about 15
+  # minutes and fails with "The job was not acquired by Runner of type hosted even after multiple attempts" before any step runs
+  # (it uses no time). This Linux job watches the build job of the same run attempt: once a Mac has started it, the watch ends;
+  # if it ended without ever getting a Mac (no runner, no steps), the watch starts this workflow again on the same branch
+  # (workflow_dispatch; the new run replaces this one through the concurrency group), up to 12 runs for one commit. Nothing is
+  # re-run after a build that ran: a build that fails for a real reason is not retried here.
+  mac-watch:
+    if: github.repository == 'AvagHovhannisyann/bcd-games'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      actions: write
+    steps:
+      - name: Start the build again if GitHub hands out no Mac
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+          SHA: ${{ github.sha }}
+          REF: ${{ github.ref_name }}
+        run: |
+          set -u
+          for i in $(seq 1 55); do
+            sleep 60
+            j=$(gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=20" \
+                  --jq '[.jobs[] | select(.name | startswith("build"))][0] // empty | "\(.status) \(.conclusion // "-") \((.steps // []) | length) \(.runner_name // "")"' || true)
+            [ -n "$j" ] || continue
+            # runner last: its name has spaces ("GitHub Actions 1000002151") and is "" for a job no Mac took
+            read -r st concl nsteps runner <<<"$j"
+            echo "$(date -u +%H:%M) build job: $st $concl runner=${runner:-none} steps=$nsteps"
+            if [ "$st" = in_progress ] && [ -n "$runner" ]; then echo "A Mac started the build; the watch ends."; exit 0; fi
+            if [ "$st" = completed ]; then
+              if [ -n "$runner" ] || [ "$nsteps" -gt 0 ]; then echo "The build ran ($concl); nothing to retry."; exit 0; fi
+              n=$(gh api "repos/$REPO/actions/runs?head_sha=$SHA&per_page=1" --jq .total_count)
+              if [ "$n" -ge 12 ]; then
+                echo "::error title=No Mac::GitHub handed out no Mac in $n runs for $SHA; not starting another."
+                exit 1
+              fi
+              echo "::notice title=No Mac this time::GitHub handed out no Mac (run $n for this commit); starting the build again."
+              gh api -X POST "repos/$REPO/actions/workflows/build-ipa.yml/dispatches" -f ref="$REF"
+              exit 0
+            fi
+          done
+          echo "The build job is still waiting for a Mac after the watch's hour; leaving it to GitHub."
+
   build:
     # madeira-bcd: runs only in the owner's repository; a fork's run is skipped.
-    if: github.repository == 'thebcd69/madeira-bcd'
-    runs-on: macos-15
+    # AvagHovhannisyann/bcd-games: the owner of this fork builds here too (the unsigned IPA becomes an artifact; nothing is signed).
+    if: github.repository == 'thebcd69/madeira-bcd' || github.repository == 'AvagHovhannisyann/bcd-games'
+    # madeira-bcd fork AvagHovhannisyann/bcd-games: app/Madeira/BCDTVOutput.swift needs the iOS 27 SDK (Xcode 27), and the
+    # macos-15 image tops out at Xcode 26.3 ("missing argument for parameter 'sessionRole'"); the macos-26 image has the newer
+    # Xcodes. "Select newest Xcode" below still picks the newest one installed. The owner's repository keeps macos-15.
+    # AvagHovhannisyann/bcd-games: GitHub's Apple-silicon Macs ran out ("The job was not acquired by Runner of type hosted even
+    # after multiple attempts", "capacity constraints ... macOS arm64", 2026-12-14). An Intel leg (macos-26-intel, with its own cache
+    # keys and "-intel-mac-build" artifact names) was tried beside macos-26 in run 49321158486: its host checks ran about 4x slower and
+    # Homebrew's llvm install alone took over an hour, so it could not finish inside the 6-hour job limit and was dropped again, and
+    # the cache keys are the owner's again (tests/host/check-moltenvk-patched.py reads them). A Mac that is not handed out is retried
+    # by the mac-watch job above instead. The matrix stays (one entry each way). The owner's repository keeps one job, named "build",
+    # on macos-15.
+    name: ${{ github.repository == 'AvagHovhannisyann/bcd-games' && format('build ({0})', matrix.runner) || 'build' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(github.repository == 'AvagHovhannisyann/bcd-games' && '{"include":[{"runner":"macos-26","tag":""}]}' || '{"include":[{"runner":"macos-15","tag":""}]}') }}
+    runs-on: ${{ matrix.runner }}
     # contents: write only so the token can see DRAFT releases, which is where
     # the Metal Shader Converter installer is kept (drafts are not public).
     # Nothing in this job creates, edits or pushes anything.
@@ -31,9 +97,54 @@ jobs:
       actions: read
     timeout-minutes: 360
     steps:
+      # AvagHovhannisyann/bcd-games: the Actions API cannot be read from the cloud sessions that maintain this fork, only check-run
+      # annotations. So every bash step of this job keeps its output and, when a command fails, posts the command and the last 80
+      # lines of its output as an ::error annotation. BASH_ENV is read by the step's own bash only (nested bash scripts skip it).
+      - name: Report failing commands as annotations
+        if: github.repository == 'AvagHovhannisyann/bcd-games'
+        shell: bash
+        run: |
+          T="$RUNNER_TEMP/bcd-errtrap.sh"
+          cat > "$T" <<'TRAP'
+          if [ -z "${BCD_STEP_PID:-}" ]; then
+            export BCD_STEP_PID=$$
+            BCD_STEP_LOG="$RUNNER_TEMP/step-$$.log"
+            exec > >(tee -a "$BCD_STEP_LOG") 2>&1
+            bcd_report() {
+              sleep 1
+              local body
+              body=$(tail -n 80 "$BCD_STEP_LOG" | python3 -c 'import sys; print(sys.stdin.read().replace("%","%25").replace("\r","").replace("\n","%0A"))')
+              echo "::error title=failed (exit $1) in $GITHUB_ACTION::$2%0A--- last output ---%0A$body"
+            }
+            trap 'bcd_report $? "$BASH_COMMAND"' ERR
+          fi
+          TRAP
+          echo "BASH_ENV=$T" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      # AvagHovhannisyann/bcd-games only (fork build mode, BCD_FORK_BUILD=1): this repository is the owner's public copy,
+      # which leaves out private files (tools/export-public.py: the log service bcd-logs/, docs/, research/, three log tools,
+      # Apple's converter library, most Markdown). From here on a host check (python3 tests/host/check-*.py) still runs as
+      # before; only when it FAILS because one of those files is absent does it print "SKIPPED (private file missing in
+      # fork): ..." instead of stopping the build (tools/fork-build/bash-env.sh, private_skip.py). Every other failure stops
+      # the build as before. prep.sh early: see its header. Nothing here runs in the owner's repository.
+      - name: "Fork build: prepare for the files this public copy leaves out"
+        if: github.repository == 'AvagHovhannisyann/bcd-games'
+        shell: bash
+        run: |
+          echo "BCD_FORK_BUILD=1" >> "$GITHUB_ENV"
+          echo "BCD_FORK_SKIPPED=$RUNNER_TEMP/fork-skipped.txt" >> "$GITHUB_ENV"
+          : > "$RUNNER_TEMP/fork-skipped.txt"
+          # The fork owner's choice: a failed host check does not stop the build; the last step fails the run and lists it.
+          echo "BCD_FORK_KEEP_GOING=1" >> "$GITHUB_ENV"
+          echo "BCD_FORK_DEFERRED=$RUNNER_TEMP/fork-deferred.txt" >> "$GITHUB_ENV"
+          : > "$RUNNER_TEMP/fork-deferred.txt"
+          cat tools/fork-build/bash-env.sh >> "$BASH_ENV"
+          BCD_FORK_BUILD=1 python3 tools/fork-build/selftest.py
+          BCD_FORK_BUILD=1 BCD_FORK_SKIPPED="$RUNNER_TEMP/fork-skipped.txt" bash tools/fork-build/prep.sh early
 
       # ContentView.swift uses glassEffect(.regular, in:), which needs the
       # iOS 26 SDK. The runner defaults to Xcode 16.4 (iOS 18.5), so pick the
@@ -47,6 +158,22 @@ jobs:
           if [ -n "$NEWEST" ]; then
             sudo xcode-select -s "$NEWEST/Contents/Developer"
             echo "::notice::selected $NEWEST"
+          fi
+
+      # madeira-bcd fork AvagHovhannisyann/bcd-games only: app/Madeira/BCDTVOutput.swift's iOS 27 TV accessory needs the iOS 27
+      # SDK, and GitHub's runners top out at Xcode 26.6 (SDK 26.5). Below SDK 27 its `#if !BCD_NO_IOS27_SDK` blocks become
+      # `#if false` in this checkout only; the app then uses the Info.plist TV path it uses on iOS 18-26.
+      - name: Leave out the iOS 27 TV accessory on an older SDK (this fork)
+        if: github.repository == 'AvagHovhannisyann/bcd-games'
+        shell: bash
+        run: |
+          V=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iOS SDK $V"
+          if [ "${V%%.*}" -lt 27 ]; then
+            perl -pi -e 's/^#if !BCD_NO_IOS27_SDK$/#if false \/\/ BCD_NO_IOS27_SDK/' app/Madeira/BCDTVOutput.swift
+            N=$(grep -c '^#if false // BCD_NO_IOS27_SDK$' app/Madeira/BCDTVOutput.swift)
+            [ "$N" = 4 ] || { echo "::error::expected 4 BCD_NO_IOS27_SDK blocks, found $N"; exit 1; }
+            echo "::notice::iOS SDK $V: built without the iOS 27 TV accessory (TV mode as on iOS 18-26)"
           fi
 
       # madeira-bcd FORK-ONLY: one build-number sequence across GitHub Actions
@@ -122,6 +249,12 @@ jobs:
       # for the 32-bit set. The program is built with llvm-mingw for both machines and compared with the tracked binaries.
       - name: Check the system tests
         run: python3 tests/host/check-systests.py
+
+      # madeira-bcd (ml2331): false guest access faults where a 4 KB Windows page allows an access its 16 KB iOS host page refused
+      # (build/ntdll-unix/ios_subpage_*.h, off unless env.MADEIRA_SUBPAGE_FIX = 1): the hooks' places, the decision layer's unit
+      # test, the instruction emulator against this Mac's CPU, and the self-test program bcd-subpage-test-x64.exe.
+      - name: Check the sub-page fault fix
+        run: python3 tests/host/check-subpage-fix.py
 
       # What those tests are told about the device and the engine (app/Madeira/BCDHostStatus.c, build/ntdll-unix/ios_host_status.h):
       # two small files in the prefix, only in the plain Windows desktop session; off, a session behaves as before.
@@ -5320,6 +5453,12 @@ jobs:
         continue-on-error: true
         run: bash tools/build-systests.sh
 
+      # madeira-bcd (ml2331): the sub-page self-test (tests/subpage/subpage_selftest.c), bcd-subpage-test-x64.exe into arm64ec-windows,
+      # started instead of the game by env.MADEIRA_SUBPAGE_SELFTEST = 1. A build that fails keeps the tracked program.
+      - name: Build the sub-page self-test (bcd-subpage-test-x64.exe)
+        continue-on-error: true
+        run: bash tools/build-subpage-selftest.sh
+
       # BCD's runtime installer (bcd-runtimes/runtimes.c, round 603): bcd-runtimes-x64.exe into arm64ec-windows, after the farm. A build that
       # fails keeps the tracked program.
       - name: Build the runtime installer (bcd-runtimes-x64.exe)
@@ -5380,9 +5519,27 @@ jobs:
           path: wine/build-arm64ec
           key: wine-arm64ec-${{ steps.winerev.outputs.sha }}-v1
 
+      # AvagHovhannisyann/bcd-games only: tools/build-wine-extra-dlls.sh builds opengl32-optin.dll only from a wine/dlls/opengl32 the pin
+      # left as it is, but "Check and patch opengl32's NULL sync" above has changed unix_private.h by then (the unix side: the PE
+      # opengl32.dll built here includes private.h, not that header). The owner's persistent build clone keeps an opengl32-optin.dll
+      # built before that patch existed (round 707); a fresh checkout never builds it, and "Verify the OpenGL pieces" failed (run
+      # 49365426118). The folder goes back to the pin for the next step only, and the patch is applied again right after it.
+      - name: "Fork build: wine/dlls/opengl32 as pinned, for opengl32-optin.dll"
+        if: github.repository == 'AvagHovhannisyann/bcd-games'
+        shell: bash
+        run: |
+          git -C wine diff --stat -- dlls/opengl32
+          git -C wine checkout -- dlls/opengl32
+
       - name: Build extra Wine DLLs for arm64ec
         continue-on-error: true
         run: bash tools/build-wine-extra-dlls.sh "$GITHUB_WORKSPACE/wine/build-native"
+
+      - name: "Fork build: opengl32's NULL sync patch again"
+        if: github.repository == 'AvagHovhannisyann/bcd-games'
+        run: |
+          python3 tools/patch-wine-gl-null-sync.py wine
+          if [ -f app/Madeira/arm64ec-windows/opengl32-optin.dll ]; then echo "opengl32-optin.dll built"; else echo "opengl32-optin.dll NOT built"; fi
 
       # madeira-bcd (build 663): the 64-bit kernel32 whose GetTickCount and GetTickCount64 read KUSER_SHARED_DATA where BCD keeps it,
       # not at 0x7ffe0000, where every read was a Mach exception (RDR2: about 20,000 a second). Built by the step above next to the shipped
@@ -6279,6 +6436,14 @@ jobs:
           echo "::notice::$(xcrun swift --version 2>&1 | grep -m1 'Swift version')"
           python3 tools/stikjit-interface-compat.py app/Frameworks/StikJIT.xcframework
 
+      # AvagHovhannisyann/bcd-games only: Send Log and Send Feedback post to the owner's log service, which is not part of
+      # the public copy; in this build they fail at once with "server not found" (tools/fork-build/prep.sh app). Logs are
+      # still written to Documents, which the Files app shows. After every source check, before Xcode compiles the app.
+      - name: "Fork build: turn off sending logs to the owner's service"
+        if: github.repository == 'AvagHovhannisyann/bcd-games'
+        shell: bash
+        run: bash tools/fork-build/prep.sh app
+
       - name: Archive (unsigned)
         shell: bash
         run: |
@@ -6398,6 +6563,7 @@ jobs:
       # A signing/upload failure is caught by the private-bucket gate below.
       - name: Sign for OTA install (private bucket)
         id: ota
+        if: github.repository == 'thebcd69/madeira-bcd'
         continue-on-error: true
         env:
           B2_KEY_ID: ${{ secrets.B2_KEY_ID }}
@@ -6420,19 +6586,72 @@ jobs:
       # private R2 bucket (the OTA step above). If that step did not succeed,
       # the build fails here instead of keeping the IPA somewhere public.
       - name: Check the IPA reached the private bucket
-        if: steps.ota.outcome != 'success'
+        if: github.repository == 'thebcd69/madeira-bcd' && steps.ota.outcome != 'success'
         run: |
           echo "::error::OTA signing/upload did not succeed: this build's IPA was not kept anywhere (no GitHub artifact by design)"
           exit 1
+
+      # AvagHovhannisyann/bcd-games (the fork owner's decision, 2026-12-14): the unsigned IPA is kept as an artifact for 7 days, to
+      # download on the iPad (github.com, signed in, the run's Summary page) and sideload. The upstream rule above (no artifact)
+      # still holds in thebcd69/madeira-bcd. Note: this fork is public, so anyone signed in to GitHub can download the artifact.
+      - name: Keep the unsigned IPA
+        id: keep_ipa
+        if: github.repository == 'AvagHovhannisyann/bcd-games'
+        uses: actions/upload-artifact@v4
+        with:
+          name: BCD-0.1.${{ steps.bn.outputs.n }}-unsigned-ipa${{ matrix.tag }}
+          path: build-out/Madeira-0.1.${{ steps.bn.outputs.n }}-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      # AvagHovhannisyann/bcd-games only: the IPA's download link as a notice (the job log is not readable from the cloud
+      # sessions that maintain this fork; annotations are).
+      - name: "Fork build: say where the IPA is"
+        if: github.repository == 'AvagHovhannisyann/bcd-games' && steps.keep_ipa.outputs.artifact-url != ''
+        shell: bash
+        run: echo "::notice title=IPA ready (built on ${{ matrix.runner }})::${{ steps.keep_ipa.outputs.artifact-url }}"
 
       # Full logs as an artifact -- the annotations above are truncated, and
       # digging them out of the raw job log is painful.
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: build-logs
+          name: build-logs${{ matrix.tag }}
           path: "*.log"
           if-no-files-found: ignore
+
+      # AvagHovhannisyann/bcd-games only: every check the fork build mode skipped, in one place (and in the run's summary).
+      - name: "Fork build: list the checks SKIPPED for private files"
+        if: always() && github.repository == 'AvagHovhannisyann/bcd-games'
+        shell: bash
+        run: |
+          f="${BCD_FORK_SKIPPED:-$RUNNER_TEMP/fork-skipped.txt}"
+          if [ -s "$f" ]; then
+            n=$(wc -l < "$f" | tr -d ' ')
+            cat "$f"
+            body=$(python3 -c 'import sys; print(sys.stdin.read().replace("%","%25").replace("\r","").replace("\n","%0A"))' < "$f")
+            echo "::notice title=Fork build: $n SKIPPED (private file missing in fork)::$body"
+          else
+            echo "Fork build: nothing was skipped"
+          fi
+
+      # AvagHovhannisyann/bcd-games only: the host checks and the package verify steps that FAILED (not for a private file) while
+      # the build kept going (BCD_FORK_KEEP_GOING, tools/fork-build/bash-env.sh). Runs after the IPA was kept, and fails the run when
+      # there are any.
+      - name: "Fork build: fail the run for the checks that failed"
+        if: always() && github.repository == 'AvagHovhannisyann/bcd-games'
+        shell: bash
+        run: |
+          f="${BCD_FORK_DEFERRED:-$RUNNER_TEMP/fork-deferred.txt}"
+          if [ -s "$f" ]; then
+            n=$(wc -l < "$f" | tr -d ' ')
+            cat "$f"
+            body=$(python3 -c 'import sys; print(sys.stdin.read().replace("%","%25").replace("\r","").replace("\n","%0A"))' < "$f")
+            echo "::error title=Fork build: $n check(s) FAILED (the build kept going)::$body"
+            exit 1
+          fi
+          echo "Fork build: no check failed"
 
       - name: Dump first build errors (on failure)
         if: failure()
@@ -6459,3 +6678,76 @@ jobs:
               fi
             done
           fi
+
+  # AvagHovhannisyann/bcd-games only. The cloud sessions that maintain this fork cannot read job logs, only annotations, and GitHub
+  # keeps the first 50 annotations of a job: in runs 49321158486 and 49365426118 the error that stopped the build came after them and
+  # was never seen. This job reads the build job's log through the API once it has finished and posts every error line in it, with
+  # the output just before it, as a few annotations of its own. It reads; it changes nothing.
+  fork-report:
+    if: "!cancelled() && github.repository == 'AvagHovhannisyann/bcd-games'"
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+    steps:
+      - name: "Fork build: the build job's errors, from its log"
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -u
+          j=$(gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=20" \
+                --jq '[.jobs[] | select(.name | startswith("build"))][0] // empty | "\(.id) \(.conclusion // "-") \((.steps // []) | length)"')
+          read -r id concl nsteps <<<"$j"
+          echo "build job ${id:-none}: $concl, $nsteps steps"
+          if [ -z "${id:-}" ] || [ "${nsteps:-0}" = 0 ]; then echo "no build ran (no Mac); nothing to report"; exit 0; fi
+          ok=0
+          for i in 1 2 3 4 5 6; do
+            # curl, not gh api: gh refuses to print a log with terminal escape sequences in it (run 49390568820). curl -L follows the
+            # redirect to the log's signed URL and does not send the token there.
+            if curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                 "https://api.github.com/repos/$REPO/actions/jobs/$id/logs" -o build.log 2>fetch.err && [ -s build.log ]; then ok=1; break; fi
+            sleep 20
+          done
+          if [ "$ok" != 1 ]; then echo "::warning title=Fork report::the build job's log could not be read: $(head -c 300 fetch.err)"; exit 0; fi
+          echo "log: $(wc -l < build.log) lines"
+          python3 - build.log "$concl" <<'PY'
+          import re, sys
+          ts = re.compile(r'^﻿?\d{4}-\d\d-\d\dT[\d:.]+Z ?')
+          ansi = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
+          L = [ansi.sub('', ts.sub('', l)) for l in open(sys.argv[1], encoding='utf-8', errors='replace').read().splitlines()]
+          cmd, start, seen, first, later = '', 0, set(), [], []
+          for i, l in enumerate(L):
+              if l.startswith('##[group]Run '):
+                  cmd, start = l[len('##[group]Run '):][:160], i
+              if not l.startswith('##[error]'):
+                  continue
+              msg = l[len('##[error]'):]
+              if (cmd, msg) in seen:
+                  continue
+              seen.add((cmd, msg))
+              ctx = [c[:300] for c in L[max(start, i - 25):i] if not c.startswith('##[')][-14:]
+              item = '[step: ' + cmd + ']\n' + '\n'.join(ctx) + '\n>>> ' + msg[:1500]
+              # the host checks the fork kept going past already have an annotation each; everything else first
+              (later if msg.startswith('check FAILED') or 'keeps going' in msg else first).append(item)
+          items = first + later
+          print(f"{len(items)} distinct error lines ({len(first)} not from a kept-going check)")
+          chunks, cur = [], ''
+          for it in items:
+              if cur and len(cur) + len(it) > 6000:
+                  chunks.append(cur); cur = ''
+              cur += it[:6000] + '\n\n'
+          if cur:
+              chunks.append(cur)
+          esc = lambda t: t.replace('%', '%25').replace('\r', '').replace('\n', '%0A')
+          for n, c in enumerate(chunks[:9], 1):
+              print(f"::error title=Fork report {n}/{min(len(chunks), 9)} (build {sys.argv[2]})::" + esc(c))
+          if len(chunks) > 9:
+              print(f"::warning title=Fork report::{len(chunks) - 9} more parts not posted (10 errors per step)")
+          tail = [l[:300] for l in L if not l.startswith('##[')][-30:]
+          print("::notice title=Fork report: the log's last lines::" + esc('\n'.join(tail)))
+          PY

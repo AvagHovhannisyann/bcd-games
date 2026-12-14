@@ -1,0 +1,9 @@
+# Fork builds only (tools/fork-build/private_skip.py): host checks whose failure, in the public copy, does not itself
+# name the file it lacks. One line per FAIL line such a file causes:
+#   <check> <private path, absent in the public copy> | <the start of that FAIL line>
+# The check is skipped only when it fails, the path is absent, and every FAIL line it prints is one listed here or one
+# that names an absent private file. Any other FAIL line still stops the build.
+tests/host/check-steam-desktop.py docs/STEAM_DESKTOP.md | docs/STEAM_DESKTOP.md describes it
+tests/host/check-vulkan-bcd.py app/Madeira/vulkan/README.md | the DLL folder is ignored, the folder's README is tracked, and the app bundles the vulkan folder
+tests/host/check-d3d8-to-d3d9.py third-party/d3d8to9/LICENSE.md | third-party/d3d8to9: every file is byte for byte the project's
+tests/host/check-d3d8-to-d3d9.py third-party/cnc-ddraw/README.md | third-party/cnc-ddraw: every file is byte for byte the project's

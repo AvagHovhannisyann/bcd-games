@@ -259,6 +259,10 @@ python3 "$R/tools/patch-fex-ios-pool-alloc-null.py" "$R/FEX" || echo "::warning:
 python3 "$R/tools/patch-fex-ios-lookup-cache-nomem.py" "$R/FEX"
 # Whichever pin (night round 2026-11-11, G2 S9; Blur 43HNJX): REPNE/REP-prefixed BSF/BSR/BTC/MOVSX/CMOVcc decode like the unprefixed forms (a protector's junk prefix was "invalid instruction")
 python3 "$R/tools/patch-fex-ios-repne-bit-ops.py" "$R/FEX" || echo "::warning::the REP/REPNE bit-op decode entries were not applied (FEX anchor changed); xtajit64.dll is built without them"
+# Whichever pin (ml2331, task 7.5): a guest write to a writable 4 KB page that shares its 16 KB host page with SMC-trapped code is claimed by
+# the tracker (invalidate + untrap the siblings, retry) instead of becoming a false access violation. MADEIRA_FEX_TRACK_HOSTPAGE=0 turns it off;
+# MADEIRA_FEX_SMC_AUTO_FULL=1 makes a host page with more than 64 such writes a second use full SMC checks for its code pages ("[fex-hostpage]").
+python3 "$R/tools/patch-fex-ios-hostpage-track.py" "$R/FEX" || echo "::warning::the host-page SMC tracking was not applied (FEX anchor changed); xtajit64.dll is built without it"
 # Opt-in, whichever pin (Porthole port, item 14; an A/B experiment): with MADEIRA_FEX_CALLRET_LEAN=1 the entry point directly after a guest CALL has no
 # suspend doorbell test (the callee's own entry point, or ExitFunctionEC, tested it on the way): two instructions fewer per call return. Default off:
 # every entry point is emitted as before. Last, so its anchors are the other overlays' output.

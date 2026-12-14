@@ -31523,6 +31523,8 @@ static void ios_log_running_image_identity( void )
              di.dli_fname ? di.dli_fname : "?", (void *)mh, (int)getpid() );
 }
 
+static void ios_subpage_read_switches( void );   /* ml2331: ios_subpage_virt.h */
+
 void virtual_init(void)
 {
     const struct preload_info **preload_info = dlsym( RTLD_DEFAULT, "wine_main_preload_info" );
@@ -31550,6 +31552,9 @@ void virtual_init(void)
     host_page_size = sysconf( _SC_PAGESIZE );
     host_page_mask = host_page_size - 1;
     TRACE( "host page size: %uk\n", (UINT)host_page_size / 1024 );
+#endif
+#ifdef WINE_IOS
+    ios_subpage_read_switches();   /* ml2331: before any guest thread; the fault path never calls getenv */
 #endif
 
 #ifdef _WIN64
@@ -33816,6 +33821,10 @@ static NTSTATUS grow_thread_stack( char *page, struct thread_stack_info *stack_i
 }
 
 
+/* ml2331: the sub-page fault fix, virtual-memory side (switches, host-page relax, per-4 KB guard pages, the history of
+ * memory calls, [subpage-prot] / [subpage-diag]). See the header. */
+#include "ios_subpage_virt.h"
+
 /* madeira-bcd (round 707, agent M4 S7; Half-Life 2 J17QEB, JSJ8EP, C6Z5YZ = round 660's M074): env.MADEIRA_GUARD_NEIGHBOUR_PASS = 1, default off,
  * per game. A host page is 16 KB, a guest page 4 KB, and get_host_page_vprot ORs the four guest bytes: a guard bit on ONE committed guest page
  * (HL2: vprot 0x23,0x31,0x27,0x27, page 1 READ|GUARD|COMMITTED) makes the whole host page PROT_NONE, and a store to page 0, which has no guard,
@@ -33878,7 +33887,9 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
         struct thread_stack_info stack_info;
         if (!is_inside_thread_stack( page, &stack_info ))
         {
-            if (ios_guard_neighbour_pass( addr, page )) ret = STATUS_SUCCESS;   /* madeira-bcd (round 707, M4 S7): the guard was the neighbour's */
+            /* ml2331: with the fix on, a guard fires only for an access to its own 4 KB page and only that page loses it */
+            if (ios_subpage_fix_on && ios_subpage_layout_ok()) ret = ios_subpage_guard_fault( addr, page );
+            else if (ios_guard_neighbour_pass( addr, page )) ret = STATUS_SUCCESS;   /* madeira-bcd (round 707, M4 S7): the guard was the neighbour's */
             else
             {
                 set_page_vprot_bits( page, host_page_size, 0, VPROT_GUARD );
@@ -34451,7 +34462,9 @@ NTSTATUS ios_virtual_handle_fault_for_thread( EXCEPTION_RECORD *rec, TEB *teb )
         struct thread_stack_info stack_info;
         if (!is_inside_thread_stack_teb( page, &stack_info, teb ))
         {
-            if (ios_guard_neighbour_pass( addr, page )) ret = STATUS_SUCCESS;   /* madeira-bcd (round 707, M4 S7): the guard was the neighbour's */
+            /* ml2331: with the fix on, a guard fires only for an access to its own 4 KB page and only that page loses it */
+            if (ios_subpage_fix_on && ios_subpage_layout_ok()) ret = ios_subpage_guard_fault( addr, page );
+            else if (ios_guard_neighbour_pass( addr, page )) ret = STATUS_SUCCESS;   /* madeira-bcd (round 707, M4 S7): the guard was the neighbour's */
             else
             {
                 set_page_vprot_bits( page, host_page_size, 0, VPROT_GUARD );
@@ -40480,6 +40493,8 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
         }
     }
 
+    if (!NT_ERROR( status ) && process == NtCurrentProcess() && ret && size_ptr)
+        ios_subpage_hist_note( 'A', *ret, *size_ptr, type, protect );   /* ml2331 */
     if (NT_ERROR( status ))
         ios_ntfail_alloc( "NtAllocateVirtualMemory", status, process, hint, want, type, protect, zero_bits, NULL, 0 );
     /* madeira-bcd (K7R, build 663): log only. Here, not at the end of the implementation, so that the answers the big-reserve path gives
@@ -42028,6 +42043,8 @@ NTSTATUS WINAPI NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE_T *s
 
     if (NT_ERROR( status ))
         ios_ntfail_alloc( "NtAllocateVirtualMemoryEx", status, process, hint, want, type, protect, 0, parameters, count );
+    else if (process == NtCurrentProcess() && ret && size_ptr)
+        ios_subpage_hist_note( 'A', *ret, *size_ptr, type, protect );   /* ml2331 */
     return status;
 }
 
@@ -42507,6 +42524,7 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
     TRACE("%p %p %08lx %x\n", process, addr, size, type );
 
 #ifdef WINE_IOS
+    if (process == NtCurrentProcess()) ios_subpage_hist_note( 'F', addr, size, type, 0 );   /* ml2331 */
     ios_vm_note_free( addr, size, type );
     ios_oversize_note_free( process, addr, type );   /* madeira-bcd (K7R, build 663): log only */
     /* ml966: a low guest allocation must be freed through its backing, and the
@@ -43110,6 +43128,9 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
     int ios_wc_image = 0;   /* ajan18: the range is in an image view (set under the virtual mutex) */
     int ios_ntprotect_early_stored = 0;   /* round 668: the out-parameters were written before set_protection */
 #endif
+#ifdef WINE_IOS
+    struct ios_subpage_prot_snap ios_sp_snap = { 0 };   /* ml2331: [subpage-prot] */
+#endif
 
 #ifdef WINE_IOS
     LPVOID ios_patch_requested = addr;
@@ -43259,8 +43280,12 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
                     dprintf( 2, "[ntprotect-early] ml668 an out-parameter lies in the range %p+0x%lx being changed to 0x%x: "
                                 "written before the change\n", base, (unsigned long)size, (unsigned)new_prot );
             }
+            ios_subpage_prot_before( base, size, &ios_sp_snap );   /* ml2331 */
 #endif
             status = set_protection( view, base, size, new_prot );
+#ifdef WINE_IOS
+            if (!status) ios_subpage_prot_after( base, size, new_prot, old, &ios_sp_snap );   /* ml2331 */
+#endif
         }
         else status = STATUS_NOT_COMMITTED;
     }
@@ -43272,6 +43297,7 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
         VIRTUAL_DEBUG_DUMP_VIEW( view );
 #ifdef WINE_IOS
         ios_self_write_note_protect( base, size, new_prot );   /* madeira-bcd: see ios_self_write */
+        ios_subpage_hist_note( 'P', base, size, new_prot, old );   /* ml2331: for [subpage-diag]'s "last calls" */
         if (!ios_ntprotect_early_stored &&
             ios_ntprotect_unarm_all_locked( addr_ptr, size_ptr, old_prot, &ios_armed_save ) > 0)
         {

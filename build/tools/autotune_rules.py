@@ -15946,6 +15946,27 @@ RULES = [
         "reason": "The game hit an invalid instruction in an entry block without a code dump. This diagnostic line records the bytes at the faulting address on the next start.",
         "evidence": ["fifa11-ill-entry-block-dump-2026-12-08 (Send Log GPB30R, build 1000)"],
     },
+    {
+        "id": "subpage-false-fault-storm",
+        "lines": ["env.MADEIRA_SUBPAGE_FIX = 1"],
+        "noRetry": True,
+        "priority": 12,
+        # ml2331 (build 1009, iPad13,16, a 64-bit Direct3D 11 game: black screen, about 237,000 access violations on host page
+        # 0x13a204000-0x13a207fff, "AV WRITE of 13A2070BD"): Windows protects memory per 4 KB page, iOS per 16 KB page. When the
+        # program (or FEX's code-write trap) makes one 4 KB page stricter, the whole 16 KB host page may become stricter, and accesses
+        # to its other three pages, which their own protection allows, fault and reach the game as access violations it never expects.
+        # build/ntdll-unix/ios_subpage_virt.h prints "[subpage-storm] ml2331" once 1000 access violations on one host page have
+        # reached the game, whatever MADEIRA_SUBPAGE_DIAG says, with how many of them were false (their 4 KB page allows the access)
+        # and "most were false" when more than half were. Only then does the line turn on the fix (ios_subpage_sig.h): such a fault
+        # is completed (the host page relaxed, or the single access performed) and not raised. Repeats on every start (noRetry).
+        # "none": the fix was already on.
+        "all": [s("[subpage-storm] ml2331", "most were false", "(MADEIRA_SUBPAGE_FIX=0)")],
+        "none": [s("[subpage-storm] ml2331", "(MADEIRA_SUBPAGE_FIX=1)")],
+        "reason": "The game kept getting access faults for memory it is allowed to use, because iOS protects memory in 16 KB "
+                  "blocks and Windows in 4 KB pages; the line lets BCD complete those accesses instead of passing them to the game.",
+        "evidence": ["synthetic-subpage-false-fault-storm (ml2331's [subpage-storm] line on the black-screen hang of build 1009, "
+                     "iPad13,16: 237k access violations on one 16 KB host page)"],
+    },
 ] + SWAP_RULES
 
 # Lines auto-tune must never add, whatever a future rule says (docs/AUTO-TUNE.md;
