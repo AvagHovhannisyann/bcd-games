@@ -6707,7 +6707,10 @@ jobs:
           if [ -z "${id:-}" ] || [ "${nsteps:-0}" = 0 ]; then echo "no build ran (no Mac); nothing to report"; exit 0; fi
           ok=0
           for i in 1 2 3 4 5 6; do
-            if gh api "repos/$REPO/actions/jobs/$id/logs" > build.log 2>fetch.err && [ -s build.log ]; then ok=1; break; fi
+            # curl, not gh api: gh refuses to print a log with terminal escape sequences in it (run 49390568820). curl -L follows the
+            # redirect to the log's signed URL and does not send the token there.
+            if curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                 "https://api.github.com/repos/$REPO/actions/jobs/$id/logs" -o build.log 2>fetch.err && [ -s build.log ]; then ok=1; break; fi
             sleep 20
           done
           if [ "$ok" != 1 ]; then echo "::warning title=Fork report::the build job's log could not be read: $(head -c 300 fetch.err)"; exit 0; fi
@@ -6715,7 +6718,8 @@ jobs:
           python3 - build.log "$concl" <<'PY'
           import re, sys
           ts = re.compile(r'^﻿?\d{4}-\d\d-\d\dT[\d:.]+Z ?')
-          L = [ts.sub('', l) for l in open(sys.argv[1], encoding='utf-8', errors='replace').read().splitlines()]
+          ansi = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
+          L = [ansi.sub('', ts.sub('', l)) for l in open(sys.argv[1], encoding='utf-8', errors='replace').read().splitlines()]
           cmd, start, seen, first, later = '', 0, set(), [], []
           for i, l in enumerate(L):
               if l.startswith('##[group]Run '):
