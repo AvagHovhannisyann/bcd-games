@@ -85,6 +85,8 @@ Every line goes in `bcd.cfg` as `env.NAME = value`. Lines starting with `#` are 
 | `env.MADEIRA_SUBPAGE_EMULATE = 0` | a different way of completing the access; only if I ask for it |
 | `env.MADEIRA_SUBPAGE_POLICY = union` | another variant; only if I ask for it |
 | `env.MADEIRA_SUBPAGE_DIAG = 0` | fewer log lines; leave it out for now |
+| `env.MADEIRA_FEX_TRACK_HOSTPAGE = 0` | turns off the emulator's half of the fix (no line: on); only if I ask for it |
+| `env.MADEIRA_FEX_SMC_AUTO_FULL = 1` | for a game whose log shows `[fex-hostpage] volatile`; only if I ask for it |
 | `env.MADEIRA_FEX_SMC = full` | a stricter emulator setting; not needed for this fix |
 
 To undo everything, delete the lines.

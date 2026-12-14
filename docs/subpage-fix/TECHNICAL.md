@@ -16,6 +16,8 @@ ml2331 adds:
   re-heal and alignment handling, which still see every fault the fix leaves alone. It is on by default; `MADEIRA_SUBPAGE_FIX=0` turns it off.
 - **A self-test program** (`bcd-subpage-test-x64.exe`, started by `MADEIRA_SUBPAGE_SELFTEST`).
 - **An auto-tune rule** keyed on `[subpage-storm]`.
+- **A FEX-side claim** for writes beside SMC-trapped code in the same 16 KB host page (task 7.5), with a thrash guard, as a BCD
+  build overlay (`tools/patch-fex-ios-hostpage-track.py`, `[fex-hostpage]`, `MADEIRA_FEX_TRACK_HOSTPAGE`, `MADEIRA_FEX_SMC_AUTO_FULL`).
 - **Host tests** (`tests/host/check-subpage-fix.py`), run in CI.
 
 Every new log tag carries `ml2331`.
@@ -150,22 +152,42 @@ guard; the fix itself works without a slot. The fault then goes on unchanged.
 All toggles are read from the environment, which is where bcd.cfg's `env.NAME = value` lines end up, and are listed in Settings › All
 settings.
 
-| Toggle | Default | Meaning |
-|---|---|---|
-| `MADEIRA_SUBPAGE_FIX` | 1 | Master switch. 0 behaves exactly as build 1009, apart from the log lines. |
-| `MADEIRA_SUBPAGE_EMULATE` | 1 | Strategy E beside a stricter sibling. 0 relaxes instead; beside a guard page or FEX-protected code it then raises the fault as build 1009 did. |
-| `MADEIRA_SUBPAGE_POLICY` | intersect | `intersect`: never weaken a stricter sibling. `union`: relax across read-only, no-access and write-watch siblings; beside a guard page or FEX-protected code, emulate as `intersect` does. |
-| `MADEIRA_SUBPAGE_DIAG` | 1 | `[subpage-diag]`/`[subpage-prot]`/`[subpage-exc]`. `[subpage-storm]` is printed regardless. |
-| `MADEIRA_SUBPAGE_SELFTEST` | 0 | The app starts `bcd-subpage-test-x64.exe` instead of the program. |
-| `MADEIRA_FEX_SMC` | unset | `mtrack` or `full` sets `FEX_SMCCHECKS` when that is unset. Any other word is ignored and logged; FEX itself silently takes unknown words as `none`. |
+| Toggle | Default | bcd.cfg line (non-default value) | Meaning |
+|---|---|---|---|
+| `MADEIRA_SUBPAGE_FIX` | 1 | `env.MADEIRA_SUBPAGE_FIX = 0` | Master switch for 7.2–7.4. 0 behaves exactly as build 1009, apart from the log lines. |
+| `MADEIRA_SUBPAGE_EMULATE` | 1 | `env.MADEIRA_SUBPAGE_EMULATE = 0` | Strategy E beside a stricter sibling. 0 relaxes instead; beside a guard page or FEX-protected code it then raises the fault as build 1009 did. |
+| `MADEIRA_SUBPAGE_POLICY` | intersect | `env.MADEIRA_SUBPAGE_POLICY = union` | `intersect`: never weaken a stricter sibling. `union`: relax across read-only, no-access and write-watch siblings; beside a guard page or FEX-protected code, emulate as `intersect` does. |
+| `MADEIRA_SUBPAGE_DIAG` | 1 | `env.MADEIRA_SUBPAGE_DIAG = 0` | `[subpage-diag]`/`[subpage-prot]`/`[subpage-exc]`. `[subpage-storm]` is printed regardless. |
+| `MADEIRA_SUBPAGE_SELFTEST` | 0 | `env.MADEIRA_SUBPAGE_SELFTEST = 1` | The app starts `bcd-subpage-test-x64.exe` instead of the program. |
+| `MADEIRA_FEX_TRACK_HOSTPAGE` | 1 | `env.MADEIRA_FEX_TRACK_HOSTPAGE = 0` | 7.5, in FEX: a write to a guest-writable 4 KB page beside SMC-trapped code in the same 16 KB host page is claimed by FEX's tracker (invalidate + untrap the trapped siblings, retry). `[fex-hostpage]`. |
+| `MADEIRA_FEX_SMC_AUTO_FULL` | 0 | `env.MADEIRA_FEX_SMC_AUTO_FULL = 1` | 7.3 step 5, in FEX: a host page with more than 64 such claims in a second stops being write-protected and its blocks validate their code per instruction (full SMC checks for those pages only). |
+| `MADEIRA_FEX_SMC` | unset | `env.MADEIRA_FEX_SMC = full` (or `mtrack`) | Sets `FEX_SMCCHECKS` when that is unset; process-wide, from the start. Any other word is ignored and logged; FEX itself silently takes unknown words as `none`. |
 
 `MADEIRA_SUBPAGE_FIX` defaults to 1, as the task asked. Auto-tune still turns it on for a game whose session ran with the fix off
 (`env.MADEIRA_SUBPAGE_FIX = 0`) and printed a `[subpage-storm]` line saying most of its 1000 faults were false. A self-test session is
 not scored.
 
-`MADEIRA_FEX_TRACK_HOSTPAGE` and `MADEIRA_FEX_SMC_AUTO_FULL` (sections 7.5 and 7.3.5) are FEX-side changes. FEX's `CLAUDE.md` forbids
-AI-generated code in that project, so they are specified for a human in `FEX-SPEC.md` and not implemented. The unix-side fix covers
-their purpose for these faults: a false fault beside FEX's trap is emulated before FEX sees it, and the trap stays intact.
+`MADEIRA_FEX_TRACK_HOSTPAGE` and `MADEIRA_FEX_SMC_AUTO_FULL` are implemented in BCD's own FEX build by
+`tools/patch-fex-ios-hostpage-track.py`, an overlay that `tools/build-xtajit64.sh` applies to the temporary build copy like BCD's other
+47 FEX overlays. The pinned submodule is not changed and nothing is sent to FEX upstream. (FEX's `CLAUDE.md` forbids AI-written code in
+contributions to FEX; the owner decided this private copy is not contributed.) What it does:
+
+- `HandleRWXAccessViolation` also claims a **write** (`ExceptionInformation[0] == 1`) when the faulting 4 KB page is committed and
+  writable for the guest (VirtualQuery: no guard, no no-access) and another 4 KB page of the same 16 KB host page is an RWX interval
+  that is trapped right now. It invalidates the code from those trapped pages, restores their write access and retries. FEX traps them
+  again on the next compile, so SMC detection stays correct. The guest's protections are never changed; only FEX's own trap is removed.
+- If no sibling is trapped, it declines: removing the trap could not help, and this also ends a retry that keeps faulting.
+- Thrash guard: more than 64 claims within a second on one host page make it volatile. With `MADEIRA_FEX_SMC_AUTO_FULL=1` (or hot
+  pages on via `MADEIRA_SMC_HOT_PAGE`) its code pages become FEX hot SMC pages: never write-protected again, and FEXCore compiles their
+  blocks with per-instruction code validation. Otherwise the page keeps being handled write by write, which is correct but slower.
+  FEX cannot switch a running process to `SMCChecks=full`, so AUTO_FULL works per page. For process-wide checks from the start, use
+  `MADEIRA_FEX_SMC=full`.
+- **Order:** the unix-side fix runs first, in Wine's fault path. With `MADEIRA_SUBPAGE_FIX=1` a write beside FEX-trapped code is
+  emulated there and never reaches FEX. The FEX claim covers what reaches FEX: the fix switched off, or a fault the unix side declines.
+  A `[fex-hostpage]` line in a log therefore means such a fault got past the unix side.
+- Checked by `tests/host/check-fex-hostpage-track.py`. It confirms the overlay applies to the pinned sources after all other overlays,
+  is idempotent and refuses a changed anchor. It also compiles the new function natively against stubs and tests claim, decline,
+  write-copy, guard, toggle and thrash cases. Both patched files pass an ARM64EC syntax check with llvm-mingw. It has not run on a device.
 
 ## Hypotheses: what the logs will show
 
@@ -175,6 +197,20 @@ their purpose for these faults: a false fault beside FEX's trap is emulated befo
 | **H2** the guest protects 4 KB sub-pages itself | `[subpage-prot]` lines whose caller RIP is in the game's image, for 4 KB ranges inside the affected host page; the history in `[subpage-diag]` names them. As stated, H2 assumes the host page is the intersection of its four pages. In this tree it is the union, so a guest read-only 4 KB page alone does not make its siblings fault. If H2 shows up, it does so together with a guard bit or EXEC. | `a.*` and `e.writecopy-siblings` PASS either way; `a.readonly-enforced` is a GAP. |
 | **H3** WRITECOPY conversion fails for the zero-fill tail | In this tree a WRITECOPY page is host-writable from the start (`get_unix_prot` maps it to RW; no conversion step exists), so a store to it can only fault when something else narrowed the host page. `[subpage-diag]` then shows the faulting 4 KB page as WRITECOPY, host `cur=r--` with `max` including write. If no sibling is stricter (no EXEC, guard or read-only page), H3 in that sense is confirmed; if one is, it is H1 or H2. | With FIX=0, `e.writecopy-write` FAILs. |
 | **H4** the guest gets the host JIT pc instead of the guest RIP | `[subpage-exc]` prints, for the first ten AVs, ExceptionAddress, `ExceptionInformation[0..1]`, the guest RIP the fix computed from FEX's state, and where the handler continued (NtContinue). Wine's own `Exception: Code: ... Address:` line is printed before FEX converts the context, so its host pc does not prove H4. | `b.handler-continue` compares the exception's address and `CONTEXT.Rip` with the probe instruction's real address. |
+
+### Which log line confirms which hypothesis
+
+| Log line | What it confirms |
+|---|---|
+| `[subpage-diag]` with a sibling marked `(fex-trap?)`, faulting page RW/WRITECOPY, host `cur=r--` | **H1** |
+| `[fex-hostpage] #N write at ... beside N SMC-tracked 4 KB page(s)` | **H1**, and that FEX handled it (the fault got past the unix side) |
+| `[fex-hostpage] volatile host page ...` | H1 with heavy traffic: the thrash guard acted |
+| `[subpage-prot]` with the caller RIP in the game image, 4 KB ranges inside the affected host page | **H2** |
+| `[subpage-diag]` with the faulting page WRITECOPY, host `cur=r--`, no stricter sibling | **H3** |
+| `[subpage-exc]` (ExceptionAddress, `[0]/[1]`, guest RIP, NtContinue target) and self-test `b.handler-continue` | **H4** (expected to show it is already correct) |
+| `[subpage-storm]` | The storm signature (more than 1000 faults on one host page) and how many were false; auto-tune reads it |
+| `[subpage-fix] ... relax/emulate/retry/volatile page` | The fix acted (no hypothesis by itself) |
+| `[subpage-test] ... RESULT` | Self-test outcome |
 
 My expectation from the code is **H1**. The JIT-pool pcs in the storm and FEX's `InvalidationTracker`, which protects single 4 KB pages
 with PAGE_EXECUTE_READ and claims only addresses inside its RWX intervals, fit it. The diagnostics will confirm or refute it. H1 to H3
@@ -240,8 +276,14 @@ Windows reports PAGE_READWRITE, so the WRITECOPY cases accept either. On the iPa
 
 ## Appendix items
 
-- **A.1** (FEX AppConfig path) and **A.3** (`Failed to mprotect last page of code buffer.`): FEX source, specified in `FEX-SPEC.md`, not
-  implemented (FEX's AI policy).
-- **A.2** (`[ec-bind] ... POOL STALE`): not addressed. It concerns the pool copy of an IAT slot at bind time, a separate mechanism.
-- **A.4** (runtime code patching by the guest): this is exactly the traffic that makes FEX trap pages next to data. With the fix on,
-  writes beside such pages complete without reaching the game; the `[subpage-diag]` `(fex-trap?)` marker shows where it happens.
+- **A.1** (FEX AppConfig path): **skipped**, not cheap to do safely without a device. Cause: on Windows, FEX's
+  `GetHomeDirectory()` (`Source/Common/Config.cpp`) takes `WINEHOMEDIR` (`\??\unix/var/mobile/.../Documents/wine`) and drops the
+  first four characters, which leaves the relative path `unix/var/mobile/...`. That path resolves inside the game's working directory
+  (the stray `unix\` folder). The global directory `/usr/local/share/fex-emu/` is a unix path used as a DOS path (`C:\usr\...`). The
+  fix needs a path form that Wine's NT layer resolves with mixed slashes, and that can only be checked on the device. Until then, per-app
+  FEX files under `Documents/wine/.config/fex-emu/AppConfig/` are not read. The spec is in `FEX-SPEC.md`.
+- **A.3** (`Failed to mprotect last page of code buffer.`): skipped, specified in `FEX-SPEC.md`.
+- **A.2** (`[ec-bind] ... POOL STALE`): skipped. It concerns the pool copy of an IAT slot at bind time, a separate mechanism.
+- **A.4** (runtime code patching by the guest): informational. It is exactly the traffic that makes FEX trap pages next to data. With
+  the fix on, writes beside such pages complete without reaching the game; `(fex-trap?)` in `[subpage-diag]` and `[fex-hostpage]`
+  show where it happens.

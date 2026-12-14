@@ -1,7 +1,9 @@
 # FEX-side changes for ml2331, specified for a human contributor
 
-FEX's own `CLAUDE.md` says AI must not be used to generate code for contributions to FEX. These changes are therefore written down here
-and not implemented. The unix-side fix (`TECHNICAL.md`) does not depend on any of them.
+Sections 1 and 2 are now implemented in BCD's own FEX build by `tools/patch-fex-ios-hostpage-track.py` (see `TECHNICAL.md`, Toggles).
+It is a build overlay for BCD's private copy and is not contributed to FEX. It differs from the text below in three ways:
+`MADEIRA_FEX_TRACK_HOSTPAGE` defaults to 1; the claim is made on the write fault itself, not by trapping all four pages up front; and
+AUTO_FULL works per page through FEX's hot SMC pages. Sections 4 (A.1) and the A.3 note remain specifications only.
 
 ## 1. Host-page-aware SMC trap (`MADEIRA_FEX_TRACK_HOSTPAGE`, task section 7.5)
 

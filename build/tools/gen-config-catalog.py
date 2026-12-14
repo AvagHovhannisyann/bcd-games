@@ -3671,6 +3671,19 @@ OVERLAY = {
                 "note": "Sets env.FEX_SMCCHECKS to mtrack or full when that is not set itself; any other word is ignored and logged (FEX_SMCCHECKS "
                         "takes it silently as none). Not a remedy for 4 KB page faults: full still write-protects code pages "
                         "(env.MADEIRA_SUBPAGE_FIX is)."},
+    # ml2331, task 7.5: tools/patch-fex-ios-hostpage-track.py.
+    "env.MADEIRA_FEX_TRACK_HOSTPAGE": {"category": "x86 emulation (FEX)", "title": "Code-write tracking covers the whole 16 KB block",
+                "kind": "bool", "default": "1", "sources": ["tools/patch-fex-ios-hostpage-track.py"],
+                "note": "On (default): a write to a writable 4 KB page that shares its 16 KB block with code the emulator write-protects is "
+                        "handled by the emulator (it drops the code translated from that block and lets the write through) instead of "
+                        "reaching the game as an access violation. Logged as [fex-hostpage]. 0: only writes into the protected 4 KB page "
+                        "itself are handled, as before. Usually env.MADEIRA_SUBPAGE_FIX handles these writes first. Read when a program starts."},
+    "env.MADEIRA_FEX_SMC_AUTO_FULL": {"category": "x86 emulation (FEX)", "title": "Busy 16 KB code blocks: full code checks instead of write protection",
+                "kind": "bool", "default": "0", "sources": ["tools/patch-fex-ios-hostpage-track.py"],
+                "note": "Only with env.MADEIRA_FEX_TRACK_HOSTPAGE on. 1: a 16 KB block that takes more than 64 such writes in a second stops "
+                        "having its code write-protected, and the code translated from it checks itself as it runs (full self-modifying code "
+                        "checks for those pages only; [fex-hostpage] volatile). 0 (default): such a block keeps being handled write by write, "
+                        "which is correct but slower. Read when a program starts."},
     "env.FEX_X87REDUCEDPRECISION": {"category": "x86 emulation (FEX)", "title": "Fast 64-bit x87 math (FEX_X87REDUCEDPRECISION)",
                 "kind": "bool", "default": "1", "sources": ["app/Madeira/WineProcessBridge.m"],
                 "note": "FEX's reduced-precision x87 does floating point in 64 bits instead of x87's 80, which is faster. A 32-bit "
