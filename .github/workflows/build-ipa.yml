@@ -30,7 +30,19 @@ jobs:
     # madeira-bcd fork AvagHovhannisyann/bcd-games: app/Madeira/BCDTVOutput.swift needs the iOS 27 SDK (Xcode 27), and the
     # macos-15 image tops out at Xcode 26.3 ("missing argument for parameter 'sessionRole'"); the macos-26 image has the newer
     # Xcodes. "Select newest Xcode" below still picks the newest one installed. The owner's repository keeps macos-15.
-    runs-on: ${{ github.repository == 'AvagHovhannisyann/bcd-games' && 'macos-26' || 'macos-15' }}
+    # AvagHovhannisyann/bcd-games: GitHub's Apple-silicon Macs ran out ("The job was not acquired by Runner of type hosted even
+    # after multiple attempts" twice on 2026-12-14, "capacity constraints ... macOS arm64"). This fork therefore asks for two Macs
+    # from separate pools at once, the Apple-silicon macos-26 and the Intel macos-26-intel (the same Xcodes, 26.0.1-26.6), and
+    # whichever GitHub hands out builds the IPA; a leg that gets no Mac fails within minutes without using any time. The Intel leg
+    # keeps its own caches (BCD_CACHE_NS: its host tools are x86_64) and names its artifacts "-intel-mac-build"; the IPA it makes is
+    # the same arm64 iOS app. The owner's repository keeps one job, named "build", on macos-15 with the same cache keys as before.
+    name: ${{ github.repository == 'AvagHovhannisyann/bcd-games' && format('build ({0})', matrix.runner) || 'build' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(github.repository == 'AvagHovhannisyann/bcd-games' && '{"include":[{"runner":"macos-26","cache_ns":"","tag":""},{"runner":"macos-26-intel","cache_ns":"x64-","tag":"-intel-mac-build"}]}' || '{"include":[{"runner":"macos-15","cache_ns":"","tag":""}]}') }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      BCD_CACHE_NS: ${{ matrix.cache_ns }}
     # contents: write only so the token can see DRAFT releases, which is where
     # the Metal Shader Converter installer is kept (drafts are not public).
     # Nothing in this job creates, edits or pushes anything.
@@ -1483,7 +1495,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: wine/build-native
-          key: wine-native-v1-${{ steps.winerev.outputs.sha }}
+          key: ${{ env.BCD_CACHE_NS }}wine-native-v1-${{ steps.winerev.outputs.sha }}
 
       - name: "Build native wine (for host-side tools: widl/wrc/wmc)"
         if: steps.winenative.outputs.cache-hit != 'true'
@@ -1509,7 +1521,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: wine/build-native
-          key: wine-native-v1-${{ steps.winerev.outputs.sha }}
+          key: ${{ env.BCD_CACHE_NS }}wine-native-v1-${{ steps.winerev.outputs.sha }}
 
       - name: Diagnose native wine tools build
         run: |
@@ -1636,7 +1648,7 @@ jobs:
             toolchains/gnutls-ios
             build/gnutls-ios/obj
             build/gnutls-ios/src
-          key: gnutls-ios-gmp6.3.0-nettle3.10.1-gnutls3.8.9-v1
+          key: ${{ env.BCD_CACHE_NS }}gnutls-ios-gmp6.3.0-nettle3.10.1-gnutls3.8.9-v1
 
       - name: Build GnuTLS stack for iOS
         if: steps.gnutlscache.outputs.cache-hit != 'true'
@@ -1663,7 +1675,7 @@ jobs:
             toolchains/gnutls-ios
             build/gnutls-ios/obj
             build/gnutls-ios/src
-          key: gnutls-ios-gmp6.3.0-nettle3.10.1-gnutls3.8.9-v1
+          key: ${{ env.BCD_CACHE_NS }}gnutls-ios-gmp6.3.0-nettle3.10.1-gnutls3.8.9-v1
 
       # Upstream's winegstreamer unix side (build/ntdll-unix) compiles against
       # toolchains/ffmpeg-ios, and the app target links the four archives from
@@ -1673,7 +1685,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: toolchains/ffmpeg-ios
-          key: ffmpeg-ios-${{ hashFiles('build/ffmpeg/build.sh', 'build/ffmpeg/src/SHA256SUMS') }}
+          key: ${{ env.BCD_CACHE_NS }}ffmpeg-ios-${{ hashFiles('build/ffmpeg/build.sh', 'build/ffmpeg/src/SHA256SUMS') }}
 
       - name: Build FFmpeg for iOS
         shell: bash
@@ -1693,7 +1705,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: toolchains/ffmpeg-ios
-          key: ffmpeg-ios-${{ hashFiles('build/ffmpeg/build.sh', 'build/ffmpeg/src/SHA256SUMS') }}
+          key: ${{ env.BCD_CACHE_NS }}ffmpeg-ios-${{ hashFiles('build/ffmpeg/build.sh', 'build/ffmpeg/src/SHA256SUMS') }}
 
       # madeira-bcd (OpenGL, build 632; docs/OPENGL.md): the desktop-OpenGL backend of the winios GL driver, MoltenVK (Vulkan on Metal) and Mesa's
       # OSMesa + Zink, as two dylibs in app/Madeira/gl/ (build/moltenvk-ios, build/mesa-ios) that the Xcode phase signs. A game uses them only when its
@@ -1712,7 +1724,7 @@ jobs:
             app/Madeira/licenses/SPIRV-Cross-Apache-2.0.txt
             app/Madeira/licenses/SPIRV-Tools-Apache-2.0.txt
             app/Madeira/licenses/cereal-BSD-3-Clause.txt
-          key: opengl-libs-v1-${{ hashFiles('build/mesa-ios/build.sh', 'build/mesa-ios/ios-arm64.cross', 'build/mesa-ios/patches/*.patch', 'build/moltenvk-ios/build.sh') }}
+          key: ${{ env.BCD_CACHE_NS }}opengl-libs-v1-${{ hashFiles('build/mesa-ios/build.sh', 'build/mesa-ios/ios-arm64.cross', 'build/mesa-ios/patches/*.patch', 'build/moltenvk-ios/build.sh') }}
 
       - name: Build MoltenVK for iOS
         if: steps.glcache.outputs.cache-hit != 'true'
@@ -1734,7 +1746,7 @@ jobs:
             app/Madeira/licenses/SPIRV-Cross-Apache-2.0.txt
             app/Madeira/licenses/SPIRV-Tools-Apache-2.0.txt
             app/Madeira/licenses/cereal-BSD-3-Clause.txt
-          key: opengl-libs-v1-${{ hashFiles('build/mesa-ios/build.sh', 'build/mesa-ios/ios-arm64.cross', 'build/mesa-ios/patches/*.patch', 'build/moltenvk-ios/build.sh') }}
+          key: ${{ env.BCD_CACHE_NS }}opengl-libs-v1-${{ hashFiles('build/mesa-ios/build.sh', 'build/mesa-ios/ios-arm64.cross', 'build/mesa-ios/patches/*.patch', 'build/moltenvk-ios/build.sh') }}
 
       # madeira-bcd (KosmicKrisp; docs/VULKAN.md): Mesa's Vulkan on Metal 4 as a third dylib in app/Madeira/gl/, for a game whose own file says
       # vulkan = kosmickrisp (iOS 26 and a Metal 4 GPU; every other game and every other device never loads it). build-kosmickrisp-bcd.sh fetches the
@@ -1761,7 +1773,7 @@ jobs:
             app/Madeira/gl/libvulkan_kosmickrisp.dylib
             app/Madeira/gl/libvulkan_kosmickrisp.version
             app/Madeira/licenses/KosmicKrisp-Mesa-license.rst
-          key: kosmickrisp-v1-${{ hashFiles('build/mesa-ios/build-kosmickrisp-bcd.sh', 'build/mesa-ios/build-kosmickrisp.sh', 'build/mesa-ios/build-playport-kosmickrisp.sh', 'build/mesa-ios/fetch-playport.py', 'build/mesa-ios/kk-stale-source.sh', 'build/mesa-ios/kosmickrisp-ios-arm64.cross', 'build/mesa-ios/kosmickrisp-patches/*.patch', 'build/mesa-ios/playport-patches/*.patch') }}
+          key: ${{ env.BCD_CACHE_NS }}kosmickrisp-v1-${{ hashFiles('build/mesa-ios/build-kosmickrisp-bcd.sh', 'build/mesa-ios/build-kosmickrisp.sh', 'build/mesa-ios/build-playport-kosmickrisp.sh', 'build/mesa-ios/fetch-playport.py', 'build/mesa-ios/kk-stale-source.sh', 'build/mesa-ios/kosmickrisp-ios-arm64.cross', 'build/mesa-ios/kosmickrisp-patches/*.patch', 'build/mesa-ios/playport-patches/*.patch') }}
 
       - name: Build KosmicKrisp for iOS
         id: kkbuild
@@ -1777,7 +1789,7 @@ jobs:
             app/Madeira/gl/libvulkan_kosmickrisp.dylib
             app/Madeira/gl/libvulkan_kosmickrisp.version
             app/Madeira/licenses/KosmicKrisp-Mesa-license.rst
-          key: kosmickrisp-v1-${{ hashFiles('build/mesa-ios/build-kosmickrisp-bcd.sh', 'build/mesa-ios/build-kosmickrisp.sh', 'build/mesa-ios/build-playport-kosmickrisp.sh', 'build/mesa-ios/fetch-playport.py', 'build/mesa-ios/kk-stale-source.sh', 'build/mesa-ios/kosmickrisp-ios-arm64.cross', 'build/mesa-ios/kosmickrisp-patches/*.patch', 'build/mesa-ios/playport-patches/*.patch') }}
+          key: ${{ env.BCD_CACHE_NS }}kosmickrisp-v1-${{ hashFiles('build/mesa-ios/build-kosmickrisp-bcd.sh', 'build/mesa-ios/build-kosmickrisp.sh', 'build/mesa-ios/build-playport-kosmickrisp.sh', 'build/mesa-ios/fetch-playport.py', 'build/mesa-ios/kk-stale-source.sh', 'build/mesa-ios/kosmickrisp-ios-arm64.cross', 'build/mesa-ios/kosmickrisp-patches/*.patch', 'build/mesa-ios/playport-patches/*.patch') }}
 
       # A build whose KosmicKrisp step failed must not carry a library of an earlier recipe: the package then has none.
       - name: Drop a stale KosmicKrisp after a failed build
@@ -1822,7 +1834,7 @@ jobs:
           path: |
             app/Madeira/gl/libMoltenVK_patched.dylib
             app/Madeira/gl/libMoltenVK_patched.version
-          key: moltenvk-patched-v1-${{ hashFiles('build/moltenvk-ios/build-patched.sh', 'build/moltenvk-ios/patches/*.patch') }}
+          key: ${{ env.BCD_CACHE_NS }}moltenvk-patched-v1-${{ hashFiles('build/moltenvk-ios/build-patched.sh', 'build/moltenvk-ios/patches/*.patch') }}
 
       - name: Build patched MoltenVK for iOS
         id: mvkpbuild
@@ -1837,7 +1849,7 @@ jobs:
           path: |
             app/Madeira/gl/libMoltenVK_patched.dylib
             app/Madeira/gl/libMoltenVK_patched.version
-          key: moltenvk-patched-v1-${{ hashFiles('build/moltenvk-ios/build-patched.sh', 'build/moltenvk-ios/patches/*.patch') }}
+          key: ${{ env.BCD_CACHE_NS }}moltenvk-patched-v1-${{ hashFiles('build/moltenvk-ios/build-patched.sh', 'build/moltenvk-ios/patches/*.patch') }}
 
       # A build whose patched MoltenVK step failed must not carry a library of an earlier recipe (or a half-written one): the package then has none.
       - name: Drop a stale patched MoltenVK after a failed build
@@ -2812,7 +2824,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: toolchains/llvm-mingw-20260421-ucrt-macos-universal
-          key: llvm-mingw-20260421-ucrt-macos-universal
+          key: ${{ env.BCD_CACHE_NS }}llvm-mingw-20260421-ucrt-macos-universal
 
       - name: Install ninja/meson and fetch llvm-mingw
         shell: bash
@@ -2853,7 +2865,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: toolchains/llvm-mingw-20260421-ucrt-macos-universal
-          key: llvm-mingw-20260421-ucrt-macos-universal
+          key: ${{ env.BCD_CACHE_NS }}llvm-mingw-20260421-ucrt-macos-universal
 
       # Bundle stock GC64 LuaJIT for LÖVE games and a second variant for
       # games whose Lua scripts use C-style comments. The loader selects the
@@ -2867,7 +2879,7 @@ jobs:
             app/Madeira/compat/love/lua51.dll.version
             app/Madeira/compat/lua-c-comments/lua51.dll
             app/Madeira/licenses/LuaJIT-MIT.txt
-          key: luajit-gc64-v1-${{ hashFiles('build/luajit-x64/build.sh', 'build/luajit-x64/*.patch') }}
+          key: ${{ env.BCD_CACHE_NS }}luajit-gc64-v1-${{ hashFiles('build/luajit-x64/build.sh', 'build/luajit-x64/*.patch') }}
 
       - name: Build the GC64 LuaJIT (LOVE games)
         if: steps.lovecache.outputs.cache-hit != 'true' && env.MINGW_OK == '1'
@@ -2883,7 +2895,7 @@ jobs:
             app/Madeira/compat/love/lua51.dll.version
             app/Madeira/compat/lua-c-comments/lua51.dll
             app/Madeira/licenses/LuaJIT-MIT.txt
-          key: luajit-gc64-v1-${{ hashFiles('build/luajit-x64/build.sh', 'build/luajit-x64/*.patch') }}
+          key: ${{ env.BCD_CACHE_NS }}luajit-gc64-v1-${{ hashFiles('build/luajit-x64/build.sh', 'build/luajit-x64/*.patch') }}
 
       # env.MADEIRA_DXGI_BUDGET_EVENTS = 1 (opt-in): the budget-change events
       # tools/patch-dxgi-budget-events.py adds to dxgi-src.dll, checked (and
@@ -2996,7 +3008,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: FEX/build-ios
-          key: fex-ios-${{ steps.fexrev.outputs.sha }}-v3
+          key: ${{ env.BCD_CACHE_NS }}fex-ios-${{ steps.fexrev.outputs.sha }}-v3
 
       # FEX 0f8edf8 AllocatorHooks.cpp defines IOS_RPM_GUARD() only inside
       # #ifdef ENABLE_FEX_ALLOCATOR, then uses it (malloc_usable_size) in the
@@ -3105,7 +3117,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: FEX/build-ios
-          key: fex-ios-${{ steps.fexrev.outputs.sha }}-v3
+          key: ${{ env.BCD_CACHE_NS }}fex-ios-${{ steps.fexrev.outputs.sha }}-v3
 
       # xtajit64.dll (FEX's ARM64EC module) with the MADEIRA_FEX_AVX opt-in:
       # games built for AVX (Ghost of Tsushima) die on their first VEX
@@ -3116,7 +3128,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: FEX/build-arm64ec
-          key: fex-arm64ec-${{ steps.fexrev.outputs.sha }}-v2
+          key: ${{ env.BCD_CACHE_NS }}fex-arm64ec-${{ steps.fexrev.outputs.sha }}-v2
 
       - name: Build xtajit64.dll (FEX fixes, AVX opt-in)
         if: env.MINGW_OK == '1'
@@ -3130,7 +3142,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: FEX/build-arm64ec
-          key: fex-arm64ec-${{ steps.fexrev.outputs.sha }}-v2
+          key: ${{ env.BCD_CACHE_NS }}fex-arm64ec-${{ steps.fexrev.outputs.sha }}-v2
 
       # madeira-bcd: FEX's aarch64 WOW64 module (xtajit.dll, the 32-bit CPU
       # backend) was only ever built by hand (build/fex-wow64/build.sh). Built
@@ -3140,7 +3152,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: FEX/build-wow64
-          key: fex-wow64-${{ steps.fexrev.outputs.sha }}-v1
+          key: ${{ env.BCD_CACHE_NS }}fex-wow64-${{ steps.fexrev.outputs.sha }}-v1
 
       - name: Build xtajit.dll (WOW64, CPUID index fix)
         if: env.MINGW_OK == '1'
@@ -3152,7 +3164,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: FEX/build-wow64
-          key: fex-wow64-${{ steps.fexrev.outputs.sha }}-v1
+          key: ${{ env.BCD_CACHE_NS }}fex-wow64-${{ steps.fexrev.outputs.sha }}-v1
 
       - name: Restore LLVM 15.0.7 iOS build
         id: llvmcache
@@ -3161,7 +3173,7 @@ jobs:
           path: |
             toolchains/llvm-ios-build
             toolchains/llvm-project
-          key: llvm-15.0.7-ios-v2
+          key: ${{ env.BCD_CACHE_NS }}llvm-15.0.7-ios-v2
 
       - name: Build LLVM 15.0.7 for iOS (two-stage, per build/dxmt-ios/README.md)
         if: steps.llvmcache.outputs.cache-hit != 'true'
@@ -3242,7 +3254,7 @@ jobs:
           path: |
             toolchains/llvm-ios-build
             toolchains/llvm-project
-          key: llvm-15.0.7-ios-v2
+          key: ${{ env.BCD_CACHE_NS }}llvm-15.0.7-ios-v2
 
       # The .metal shaders below need a Metal compiler. `xcodebuild
       # -downloadComponent` only exists on Xcode 16+; on older Xcode it exits 64
@@ -4160,7 +4172,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: app/Madeira/i386-windows
-          key: ${{ steps.i386rev.outputs.key }}
+          key: ${{ env.BCD_CACHE_NS }}${{ steps.i386rev.outputs.key }}
 
       - name: Build i386 farm (WoW64)
         id: i386build
@@ -4178,7 +4190,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: app/Madeira/i386-windows
-          key: ${{ steps.i386rev.outputs.key }}
+          key: ${{ env.BCD_CACHE_NS }}${{ steps.i386rev.outputs.key }}
 
       - name: Put back the files patched for the i386 farm only (x64 machine answer)
         if: always()
@@ -5459,7 +5471,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: wine/build-arm64ec
-          key: wine-arm64ec-${{ steps.winerev.outputs.sha }}-v1
+          key: ${{ env.BCD_CACHE_NS }}wine-arm64ec-${{ steps.winerev.outputs.sha }}-v1
 
       - name: Build extra Wine DLLs for arm64ec
         continue-on-error: true
@@ -5519,7 +5531,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: wine-fresh
-          key: wine-fresh-${{ steps.winerev.outputs.sha }}-v1
+          key: ${{ env.BCD_CACHE_NS }}wine-fresh-${{ steps.winerev.outputs.sha }}-v1
 
       # The native ARM64 shell32 navigation-pane guard ships under its own name with a separate opt-in.
       - name: Build the rebuilt 64-bit Wine set (env.MADEIRA_WIN64_FRESH)
@@ -5532,7 +5544,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: wine-fresh
-          key: wine-fresh-${{ steps.winerev.outputs.sha }}-v1
+          key: ${{ env.BCD_CACHE_NS }}wine-fresh-${{ steps.winerev.outputs.sha }}-v1
 
       - name: Verify the rebuilt 64-bit Wine set
         run: python3 tools/check-wine-fresh-shipped.py app/Madeira
@@ -5552,7 +5564,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build/dxc-win/out
-          key: dxc-win-x64-v1-${{ hashFiles('build/dxc-win/0001-mingw-w64-build.patch', 'build/dxc-win/mingw-x86_64.cmake', 'tools/build-dxcompiler.sh') }}
+          key: ${{ env.BCD_CACHE_NS }}dxc-win-x64-v1-${{ hashFiles('build/dxc-win/0001-mingw-w64-build.patch', 'build/dxc-win/mingw-x86_64.cmake', 'tools/build-dxcompiler.sh') }}
 
       - name: Build dxcompiler.dll and ship it as dxcompiler-optin.dll
         if: env.MINGW_OK == '1'
@@ -5565,7 +5577,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: build/dxc-win/out
-          key: dxc-win-x64-v1-${{ hashFiles('build/dxc-win/0001-mingw-w64-build.patch', 'build/dxc-win/mingw-x86_64.cmake', 'tools/build-dxcompiler.sh') }}
+          key: ${{ env.BCD_CACHE_NS }}dxc-win-x64-v1-${{ hashFiles('build/dxc-win/0001-mingw-w64-build.patch', 'build/dxc-win/mingw-x86_64.cmake', 'tools/build-dxcompiler.sh') }}
 
       # M1-S10 (build 708): icuuc-optin.dll and icuin-optin.dll, ICU4C 78.3 (Unicode licence) built for ARM64EC from the release tarball in Debian's
       # archive (SHA-256 checked; tools/build-icu-optin.sh) for Qt 6 programs. Only build/icu-win/out (the two stripped DLLs and their stamp, about
@@ -5576,7 +5588,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build/icu-win/out
-          key: icu-win-arm64ec-v1-${{ hashFiles('tools/build-icu-optin.sh', 'build/icu-win/trim-data.py', 'build/icu-win/icu-probe.c', 'build/icu-win/icu-probe.expected', 'build/icu-win/check-icu-dlls.py', 'build/icu-win/ICU-LICENSE.txt') }}
+          key: ${{ env.BCD_CACHE_NS }}icu-win-arm64ec-v1-${{ hashFiles('tools/build-icu-optin.sh', 'build/icu-win/trim-data.py', 'build/icu-win/icu-probe.c', 'build/icu-win/icu-probe.expected', 'build/icu-win/check-icu-dlls.py', 'build/icu-win/ICU-LICENSE.txt') }}
 
       - name: Build ICU and ship it as icuuc-optin.dll and icuin-optin.dll
         if: env.MINGW_OK == '1'
@@ -5589,7 +5601,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: build/icu-win/out
-          key: icu-win-arm64ec-v1-${{ hashFiles('tools/build-icu-optin.sh', 'build/icu-win/trim-data.py', 'build/icu-win/icu-probe.c', 'build/icu-win/icu-probe.expected', 'build/icu-win/check-icu-dlls.py', 'build/icu-win/ICU-LICENSE.txt') }}
+          key: ${{ env.BCD_CACHE_NS }}icu-win-arm64ec-v1-${{ hashFiles('tools/build-icu-optin.sh', 'build/icu-win/trim-data.py', 'build/icu-win/icu-probe.c', 'build/icu-win/icu-probe.expected', 'build/icu-win/check-icu-dlls.py', 'build/icu-win/ICU-LICENSE.txt') }}
 
       # Round 624 (agent E2 S3): the step that builds the opt-in DLLs may fail without failing the build; a DLL a game list or an
       # auto-tune rule names in env.MADEIRA_OPTIN_DLLS (Glyphica's kernelbase-optin.dll, build 624) must not go missing silently.
@@ -5605,7 +5617,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: wine/build-arm64ec
-          key: wine-arm64ec-${{ steps.winerev.outputs.sha }}-v1
+          key: ${{ env.BCD_CACHE_NS }}wine-arm64ec-${{ steps.winerev.outputs.sha }}-v1
 
       # d3d10/avifil32/vulkan-1 stand-ins from Wine's .spec export lists:
       # Crysis Remastered imports all three and fails to load without them.
@@ -6523,7 +6535,7 @@ jobs:
         if: github.repository == 'AvagHovhannisyann/bcd-games'
         uses: actions/upload-artifact@v4
         with:
-          name: BCD-0.1.${{ steps.bn.outputs.n }}-unsigned-ipa
+          name: BCD-0.1.${{ steps.bn.outputs.n }}-unsigned-ipa${{ matrix.tag }}
           path: build-out/Madeira-0.1.${{ steps.bn.outputs.n }}-unsigned.ipa
           if-no-files-found: error
           retention-days: 7
@@ -6534,14 +6546,14 @@ jobs:
       - name: "Fork build: say where the IPA is"
         if: github.repository == 'AvagHovhannisyann/bcd-games' && steps.keep_ipa.outputs.artifact-url != ''
         shell: bash
-        run: echo "::notice title=IPA ready::${{ steps.keep_ipa.outputs.artifact-url }}"
+        run: echo "::notice title=IPA ready (built on ${{ matrix.runner }})::${{ steps.keep_ipa.outputs.artifact-url }}"
 
       # Full logs as an artifact -- the annotations above are truncated, and
       # digging them out of the raw job log is painful.
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: build-logs
+          name: build-logs${{ matrix.tag }}
           path: "*.log"
           if-no-files-found: ignore
 
